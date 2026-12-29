@@ -4,6 +4,8 @@
 #include <QAccessibilityHints>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QHoverEvent>
 #include <QPainter>
 #include <QPaintEvent>
@@ -13,6 +15,7 @@
 #include <QStyle>
 #include <QStyleHints>
 #include <QStyleOptionButton>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -22,9 +25,118 @@
 #endif
 
 namespace boot {
+bool Spring::step(qreal dt, qreal precision) {
+    if (settled(precision)) {
+        value = target;
+        velocity = 0.0;
+        return false;
+    }
+    // Two semi-implicit substeps guarantee stability even at high stiffness.
+    const qreal sub = dt * 0.5;
+    for (int i = 0; i < 2; ++i) {
+        const qreal force = (target - value) * stiffness - velocity * damping;
+        velocity += force * sub;
+        value += velocity * sub;
+    }
+    if (settled(precision)) {
+        value = target;
+        velocity = 0.0;
+        return false;
+    }
+    return true;
+}
+
+bool Spring::settled(qreal precision) const {
+    return std::abs(target - value) <= precision && std::abs(velocity) <= precision * 6.0;
+}
+
 namespace {
 ThemePalette gThemePalette = ThemePalette::Aurora;
 QList<QPointer<GlassPane>> gActivePanes;
+
+// Demand-driven shared spring ticker: runs at up to ~120Hz while animating, 0% CPU when idle.
+class SpringClock final : public QObject {
+public:
+    using Tick = std::function<bool(qreal)>;
+
+    static SpringClock *instance(bool create = true) {
+        static QPointer<SpringClock> clock;
+        if (create && !clock && QCoreApplication::instance())
+            clock = new SpringClock(QCoreApplication::instance());
+        return clock.data();
+    }
+
+    void add(QObject *owner, Tick tick) {
+        if (!owner) return;
+        for (auto &entry : entries_) {
+            if (entry.owner.data() == owner) {
+                entry.tick = std::move(tick);
+                ensureRunning();
+                return;
+            }
+        }
+        entries_.append({QPointer<QObject>(owner), std::move(tick)});
+        ensureRunning();
+    }
+
+    void remove(const QObject *owner) {
+        for (qsizetype i = entries_.size() - 1; i >= 0; --i) {
+            if (!entries_.at(i).owner || entries_.at(i).owner.data() == owner)
+                entries_.removeAt(i);
+        }
+        if (entries_.isEmpty()) timer_.stop();
+    }
+
+private:
+    struct Entry {
+        QPointer<QObject> owner;
+        Tick tick;
+    };
+
+    explicit SpringClock(QObject *parent) : QObject(parent) {
+        timer_.setTimerType(Qt::PreciseTimer);
+        timer_.setInterval(8);
+        connect(&timer_, &QTimer::timeout, this, [this] { stepAll(); });
+    }
+
+    void ensureRunning() {
+        if (timer_.isActive()) return;
+        elapsed_.restart();
+        timer_.start();
+    }
+
+    void stepAll() {
+        const qreal dt = std::clamp(elapsed_.restart() / 1000.0, 0.004, 0.032);
+        // Copy pointers/callbacks defensively in case a tick triggers destruction.
+        const auto snapshot = entries_;
+        QList<QPointer<QObject>> finished;
+        for (const auto &entry : snapshot) {
+            if (!entry.owner) {
+                finished.append(entry.owner);
+                continue;
+            }
+            if (!entry.tick(dt)) finished.append(entry.owner);
+        }
+        for (qsizetype i = entries_.size() - 1; i >= 0; --i) {
+            const auto &owner = entries_.at(i).owner;
+            if (!owner) {
+                entries_.removeAt(i);
+                continue;
+            }
+            for (const auto &done : finished) {
+                if (done.data() == owner.data()) {
+                    entries_.removeAt(i);
+                    break;
+                }
+            }
+        }
+        if (entries_.isEmpty()) timer_.stop();
+    }
+
+    QTimer timer_;
+    QElapsedTimer elapsed_;
+    QList<Entry> entries_;
+};
 
 QColor withAlpha(QColor color, int alpha) {
     color.setAlpha(std::clamp(alpha, 0, 255));
@@ -37,6 +149,11 @@ QColor scaleAlpha(QColor color, qreal factor) {
 
 QString cssRgba(const QColor &c) {
     return QStringLiteral("rgba(%1,%2,%3,%4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha());
+}
+
+qreal smoothStep(qreal edge0, qreal edge1, qreal x) {
+    const qreal t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
 }
 
 // Smooth Gaussian-like radial falloff eliminates visible circular rings.
@@ -78,28 +195,91 @@ void ditherPremultiplied(QImage &image) {
     }
 }
 
-void drawBackdropRefraction(QPainter &painter, const QWidget *control, const GlassPane *pane,
-                            const QRectF &box, qreal radius, qreal zoom, qreal opacity) {
+// SDF-based Liquid Glass edge refraction + subtle chromatic aberration (inspired by rdev/liquid-glass-react).
+// Keeps the capsule center crystal-clear for typography while physically bending light along the curved rim.
+void drawSdfLiquidRefraction(QPainter &painter, const QWidget *control, const GlassPane *pane,
+                             const QRectF &box, qreal radius, qreal bendStrength, qreal opacity) {
     if (!pane || pane->backdrop().isNull() || pane->width() <= 0 || pane->height() <= 0 || opacity <= 0)
         return;
     const QImage &backdrop = pane->backdrop();
+    const int bw = backdrop.width();
+    const int bh = backdrop.height();
+    if (bw < 4 || bh < 4 || box.width() < 8 || box.height() < 8) return;
+
+    // Sample on a half-resolution grid (typically ~75x17 pixels) for 120fps fluid speed.
+    const int sw = std::clamp(qRound(box.width() * 0.5), 16, 180);
+    const int sh = std::clamp(qRound(box.height() * 0.5), 10, 48);
+    QImage lensImg(sw, sh, QImage::Format_ARGB32_Premultiplied);
+
     const QPoint origin = control->mapTo(pane, QPoint());
-    const qreal sx = qreal(backdrop.width()) / pane->width();
-    const qreal sy = qreal(backdrop.height()) / pane->height();
-    QRectF source((origin.x() + box.left()) * sx, (origin.y() + box.top()) * sy,
-                  box.width() * sx, box.height() * sy);
-    const qreal insetX = source.width() * (1.0 - 1.0 / zoom) * 0.5;
-    const qreal insetY = source.height() * (1.0 - 1.0 / zoom) * 0.5;
-    source = source.adjusted(insetX, insetY, -insetX, -insetY)
-                   .intersected(QRectF(0, 0, backdrop.width(), backdrop.height()));
-    if (source.isEmpty()) return;
+    const qreal sx = qreal(bw) / pane->width();
+    const qreal sy = qreal(bh) / pane->height();
+    const qreal srcLeft = (origin.x() + box.left()) * sx;
+    const qreal srcTop = (origin.y() + box.top()) * sy;
+    const qreal srcW = box.width() * sx;
+    const qreal srcH = box.height() * sy;
+
+    const qreal halfW = sw * 0.5;
+    const qreal halfH = sh * 0.5;
+    const qreal r = halfH;
+    const qreal straightHalfW = qMax(0.0, halfW - r);
+    const qreal maxShift = qMin(srcW, srcH) * 0.22 * bendStrength;
+    const qreal aberration = maxShift * 0.24;
+
+    const auto samplePixel = [&](qreal fx, qreal fy) -> QRgb {
+        const int ix = std::clamp(qRound(fx), 0, bw - 1);
+        const int iy = std::clamp(qRound(fy), 0, bh - 1);
+        return reinterpret_cast<const QRgb *>(backdrop.constScanLine(iy))[ix];
+    };
+
+    for (int y = 0; y < sh; ++y) {
+        auto *dst = reinterpret_cast<QRgb *>(lensImg.scanLine(y));
+        const qreal py = (y + 0.5) - halfH;
+        const qreal v = (y + 0.5) / sh;
+        for (int x = 0; x < sw; ++x) {
+            const qreal px = (x + 0.5) - halfW;
+            const qreal u = (x + 0.5) / sw;
+
+            // Signed distance inside capsule (0 at border, -r along spine)
+            const qreal qx = std::abs(px) - straightHalfW;
+            const qreal dx = qMax(qx, 0.0);
+            const qreal dist = std::hypot(dx, py);
+            const qreal sdf = dist - r;
+            const qreal edgeDepth = std::clamp(-sdf / r, 0.0, 1.0);
+            const qreal rimFactor = 1.0 - smoothStep(0.0, 0.62, edgeDepth);
+            const qreal bend = rimFactor * rimFactor * maxShift;
+
+            // Outward normal on capsule bevel -> bend rays inward like a convex crown-glass droplet
+            qreal nx = 0.0, ny = 0.0;
+            if (dist > 0.001) {
+                nx = (px >= 0.0 ? dx : -dx) / dist;
+                ny = py / dist;
+            }
+            const qreal baseX = srcLeft + u * srcW;
+            const qreal baseY = srcTop + v * srcH;
+
+            if (bend < 0.35) {
+                dst[x] = samplePixel(baseX - nx * bend, baseY - ny * bend);
+            } else {
+                const qreal ca = rimFactor * aberration;
+                const QRgb pR = samplePixel(baseX - nx * (bend + ca), baseY - ny * (bend + ca));
+                const QRgb pG = samplePixel(baseX - nx * bend,        baseY - ny * bend);
+                const QRgb pB = samplePixel(baseX - nx * (bend - ca), baseY - ny * (bend - ca));
+                const int a = qAlpha(pG);
+                dst[x] = qRgba(std::clamp(qRed(pR), 0, a),
+                               std::clamp(qGreen(pG), 0, a),
+                               std::clamp(qBlue(pB), 0, a), a);
+            }
+        }
+    }
+
     QPainterPath clip;
     clip.addRoundedRect(box, radius, radius);
     painter.save();
     painter.setClipPath(clip, Qt::IntersectClip);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     painter.setOpacity(painter.opacity() * opacity);
-    painter.drawImage(box, backdrop, source);
+    painter.drawImage(box, lensImg);
     painter.restore();
 }
 
@@ -121,13 +301,13 @@ void drawGlassShadow(QPainter &p, const QRectF &box, qreal radius, const QColor 
     p.restore();
 }
 
-// Physical Liquid Glass optical layers: internal cursor caustic + curved bevel specular rim + inner thickness.
+// Physical Liquid Glass optics: curved dome sheen, prismatic micro-dispersion lip, internal caustic & cursor rim.
 void drawLiquidGlassOptics(QPainter &p, const QRectF &box, qreal radius, const QPointF &focal,
                            qreal hover, bool dark, bool primary, bool nativeGlass, bool frosted) {
-    const qreal clampedHover = std::clamp(hover, 0.0, 1.0);
+    const qreal h = std::clamp(hover, 0.0, 1.0);
     p.save();
 
-    // 1. Subtle overhead specular glass dome + bottom refractive bounce
+    // 1. Overhead curved dome sheen + bottom refractive caustic bounce
     QLinearGradient dome(box.topLeft(), box.bottomLeft());
     if (primary) {
         dome.setColorAt(0.00, QColor(255, 255, 255, nativeGlass ? 46 : 64));
@@ -137,7 +317,7 @@ void drawLiquidGlassOptics(QPainter &p, const QRectF &box, qreal radius, const Q
     } else if (nativeGlass) {
         dome.setColorAt(0.00, QColor(255, 255, 255, dark ? 22 : 42));
         dome.setColorAt(0.42, Qt::transparent);
-        dome.setColorAt(1.00, QColor(255, 255, 255, dark ? 12 : 26));
+        dome.setColorAt(1.00, QColor(255, 255, 255, dark ? 12 : 28));
     } else {
         dome.setColorAt(0.00, QColor(255, 255, 255, dark ? 30 : (frosted ? 48 : 88)));
         dome.setColorAt(0.42, Qt::transparent);
@@ -148,43 +328,41 @@ void drawLiquidGlassOptics(QPainter &p, const QRectF &box, qreal radius, const Q
     p.setBrush(dome);
     p.drawRoundedRect(box, radius, radius);
 
-    // 2. Hover wakes the glass with luminous internal caustics (never a muddy gray film)
-    if (clampedHover > 0.001) {
-        // Gentle overall luminous awakening
+    // 2. Hover wakes the droplet with luminous internal caustic + silky glow
+    if (h > 0.001) {
         const int liftAlpha = primary
-            ? (nativeGlass ? 26 : 32)
-            : (dark ? (nativeGlass ? 22 : 28) : (nativeGlass ? 36 : (frosted ? 38 : 48)));
-        p.setBrush(QColor(255, 255, 255, qRound(liftAlpha * clampedHover)));
+            ? (nativeGlass ? 28 : 34)
+            : (dark ? (nativeGlass ? 24 : 30) : (nativeGlass ? 38 : (frosted ? 38 : 50)));
+        p.setBrush(QColor(255, 255, 255, qRound(liftAlpha * h)));
         p.drawRoundedRect(box, radius, radius);
 
-        // Localized optical caustic beneath cursor
-        QRadialGradient caustic(focal, qMax(box.width() * 0.56, box.height() * 1.8));
+        QRadialGradient caustic(focal, qMax(box.width() * 0.56, box.height() * 1.85));
         const int peak = primary
-            ? (nativeGlass ? 66 : 82)
-            : (dark ? (nativeGlass ? 54 : 68) : (nativeGlass ? 92 : (frosted ? 82 : 118)));
-        caustic.setColorAt(0.00, QColor(255, 255, 255, qRound(peak * clampedHover)));
-        caustic.setColorAt(0.48, QColor(255, 255, 255, qRound(peak * 0.30 * clampedHover)));
+            ? (nativeGlass ? 70 : 86)
+            : (dark ? (nativeGlass ? 58 : 72) : (nativeGlass ? 98 : (frosted ? 84 : 124)));
+        caustic.setColorAt(0.00, QColor(255, 255, 255, qRound(peak * h)));
+        caustic.setColorAt(0.48, QColor(255, 255, 255, qRound(peak * 0.30 * h)));
         caustic.setColorAt(1.00, Qt::transparent);
         p.setBrush(caustic);
         p.drawRoundedRect(box, radius, radius);
     }
 
-    // 3. Curved bevel rim (outer soft edge + inner thickness facet)
+    // 3. Curved bevel rim + inner thickness facet + delicate prismatic edge dispersion
     if (!nativeGlass) {
         QLinearGradient rim(box.topLeft(), box.bottomLeft());
         if (primary) {
-            rim.setColorAt(0.00, QColor(255, 255, 255, 165 + qRound(55 * clampedHover)));
-            rim.setColorAt(0.45, QColor(255, 255, 255, 42 + qRound(34 * clampedHover)));
-            rim.setColorAt(1.00, QColor(255, 255, 255, 86 + qRound(48 * clampedHover)));
+            rim.setColorAt(0.00, QColor(255, 255, 255, 165 + qRound(55 * h)));
+            rim.setColorAt(0.45, QColor(255, 255, 255, 42 + qRound(34 * h)));
+            rim.setColorAt(1.00, QColor(255, 255, 255, 86 + qRound(48 * h)));
         } else if (dark) {
-            rim.setColorAt(0.00, QColor(255, 255, 255, (frosted ? 76 : 108) + qRound(76 * clampedHover)));
-            rim.setColorAt(0.48, QColor(255, 255, 255, 26 + qRound(32 * clampedHover)));
-            rim.setColorAt(1.00, QColor(255, 255, 255, (frosted ? 42 : 66) + qRound(48 * clampedHover)));
+            rim.setColorAt(0.00, QColor(255, 255, 255, (frosted ? 76 : 108) + qRound(76 * h)));
+            rim.setColorAt(0.48, QColor(255, 255, 255, 26 + qRound(32 * h)));
+            rim.setColorAt(1.00, QColor(255, 255, 255, (frosted ? 42 : 66) + qRound(48 * h)));
         } else {
-            rim.setColorAt(0.00, QColor(255, 255, 255, 224 + qRound(31 * clampedHover)));
-            rim.setColorAt(0.48, QColor(255, 255, 255, (frosted ? 88 : 118) + qRound(42 * clampedHover)));
+            rim.setColorAt(0.00, QColor(255, 255, 255, 224 + qRound(31 * h)));
+            rim.setColorAt(0.48, QColor(255, 255, 255, (frosted ? 88 : 118) + qRound(42 * h)));
             rim.setColorAt(0.82, QColor(124, 140, 168, frosted ? 38 : 28));
-            rim.setColorAt(1.00, QColor(255, 255, 255, (frosted ? 132 : 168) + qRound(46 * clampedHover)));
+            rim.setColorAt(1.00, QColor(255, 255, 255, (frosted ? 132 : 168) + qRound(46 * h)));
         }
         p.setBrush(Qt::NoBrush);
         p.setPen(QPen(QBrush(rim), 1.0));
@@ -193,34 +371,41 @@ void drawLiquidGlassOptics(QPainter &p, const QRectF &box, qreal radius, const Q
         const QRectF inner = box.adjusted(1.0, 1.0, -1.0, -1.0);
         if (inner.height() > 6) {
             const qreal innerR = inner.height() * 0.5;
-            QLinearGradient innerBevel(inner.topLeft(), inner.bottomLeft());
-            innerBevel.setColorAt(0.00, QColor(255, 255, 255, dark ? 28 : (frosted ? 54 : 88)));
-            innerBevel.setColorAt(0.45, Qt::transparent);
-            innerBevel.setColorAt(0.85, Qt::transparent);
-            innerBevel.setColorAt(1.00, dark ? QColor(0, 0, 0, 26)
-                                             : QColor(92, 108, 138, primary ? 26 : 18));
-            p.setPen(QPen(QBrush(innerBevel), 0.8));
+            // Subtle ice-cyan to soft-lavender inner prismatic refraction sheen on crystal glass
+            QLinearGradient innerBevel(inner.topLeft(), inner.bottomRight());
+            if (!frosted && !primary) {
+                innerBevel.setColorAt(0.00, dark ? QColor(186, 232, 255, 42 + qRound(26 * h))
+                                                 : QColor(255, 255, 255, 108 + qRound(44 * h)));
+                innerBevel.setColorAt(0.48, Qt::transparent);
+                innerBevel.setColorAt(1.00, dark ? QColor(214, 198, 255, 34 + qRound(22 * h))
+                                                 : QColor(210, 224, 252, 62 + qRound(28 * h)));
+            } else {
+                innerBevel.setColorAt(0.00, QColor(255, 255, 255, dark ? 28 : 56));
+                innerBevel.setColorAt(0.45, Qt::transparent);
+                innerBevel.setColorAt(1.00, dark ? QColor(0, 0, 0, 24)
+                                                 : QColor(92, 108, 138, primary ? 24 : 16));
+            }
+            p.setPen(QPen(QBrush(innerBevel), 0.85));
             p.drawRoundedRect(inner, innerR, innerR);
         }
     }
 
-    // 4. Cursor-tracking specular border highlight (key Liquid Glass / visionOS signature)
-    if (clampedHover > 0.001) {
+    // 4. Cursor-tracking specular border highlight (Liquid Glass / visionOS optical signature)
+    if (h > 0.001) {
         if (nativeGlass && !primary && !dark) {
-            // Subtle refractive lower lip gives pure white specular highlight crisp definition on bright backgrounds.
             QLinearGradient glassLip(box.topLeft(), box.bottomLeft());
-            glassLip.setColorAt(0.0, QColor(255, 255, 255, qRound(155 * clampedHover)));
+            glassLip.setColorAt(0.0, QColor(255, 255, 255, qRound(165 * h)));
             glassLip.setColorAt(0.6, Qt::transparent);
-            glassLip.setColorAt(1.0, QColor(64, 82, 118, qRound(30 * clampedHover)));
+            glassLip.setColorAt(1.0, QColor(64, 82, 118, qRound(30 * h)));
             p.setBrush(Qt::NoBrush);
             p.setPen(QPen(QBrush(glassLip), 1.0));
             p.drawRoundedRect(box, radius, radius);
         }
         QRadialGradient rimSpecular(focal, qMax(box.width() * 0.52, box.height() * 1.55));
-        const int rimPeak = primary ? 225 : (dark ? 185 : 242);
-        rimSpecular.setColorAt(0.00, QColor(255, 255, 255, qRound(rimPeak * clampedHover)));
-        rimSpecular.setColorAt(0.55, QColor(255, 255, 255, qRound(rimPeak * 0.32 * clampedHover)));
-        rimSpecular.setColorAt(1.00, QColor(255, 255, 255, qRound((dark ? 22 : 34) * clampedHover)));
+        const int rimPeak = primary ? 230 : (dark ? 192 : 246);
+        rimSpecular.setColorAt(0.00, QColor(255, 255, 255, qRound(rimPeak * h)));
+        rimSpecular.setColorAt(0.55, QColor(255, 255, 255, qRound(rimPeak * 0.34 * h)));
+        rimSpecular.setColorAt(1.00, QColor(255, 255, 255, qRound((dark ? 24 : 36) * h)));
         p.setBrush(Qt::NoBrush);
         p.setPen(QPen(QBrush(rimSpecular), 1.25));
         p.drawRoundedRect(box, radius, radius);
@@ -709,6 +894,235 @@ GlassPane *findGlassPane(QWidget *widget) {
     return nullptr;
 }
 
+GlassCard::GlassCard(QWidget *parent) : QFrame(parent) {
+    setObjectName("card");
+    setAttribute(Qt::WA_Hover);
+    setMouseTracking(true);
+}
+
+GlassCard::~GlassCard() {
+    if (auto *clock = SpringClock::instance(false)) clock->remove(this);
+}
+
+void GlassCard::wakePhysics() {
+    if (!settingsMotionAllowed() || highContrast()) {
+        spotlight_.snap(spotlight_.target);
+        update();
+        return;
+    }
+    if (physicsActive_) return;
+    if (auto *clock = SpringClock::instance()) {
+        physicsActive_ = true;
+        clock->add(this, [this](qreal dt) {
+            stepPhysics(dt);
+            return physicsActive_;
+        });
+    }
+}
+
+void GlassCard::stepPhysics(qreal dt) {
+    const bool active = spotlight_.step(dt, 0.002);
+    physicsActive_ = active;
+    update();
+}
+
+bool GlassCard::event(QEvent *event) {
+    const auto type = event->type();
+    if (!highContrast()) {
+        if (type == QEvent::HoverEnter) {
+            cursor_ = static_cast<QHoverEvent *>(event)->position();
+            spotlight_.target = 1.0;
+            wakePhysics();
+        } else if (type == QEvent::HoverMove) {
+            const auto pos = static_cast<QHoverEvent *>(event)->position();
+            if ((pos - cursor_).manhattanLength() >= 2.0) {
+                cursor_ = pos;
+                if (spotlight_.value > 0.005 || spotlight_.target > 0.0) update();
+            }
+        } else if (type == QEvent::HoverLeave) {
+            spotlight_.target = 0.0;
+            wakePhysics();
+        }
+    }
+    return QFrame::event(event);
+}
+
+void GlassCard::paintEvent(QPaintEvent *event) {
+    QFrame::paintEvent(event);
+    const qreal intensity = std::clamp(spotlight_.value, 0.0, 1.0);
+    if (highContrast() || intensity <= 0.004) return;
+
+    const auto *pane = findGlassPane(this);
+    const GlassStyle glassStyle = pane ? pane->glassStyle() : GlassStyle::Crystal;
+    const bool frosted = glassStyle == GlassStyle::Frosted;
+    const bool dark = darkMode();
+    const qreal radius = frosted ? 16.0 : 20.0;
+    const QRectF bounds = QRectF(rect()).adjusted(0.6, 0.6, -0.6, -0.6);
+
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+
+    // Subtle interior ambient glow (Magic UI MagicCard spotlight feel, kept whisper-soft)
+    QRadialGradient bodyGlow(cursor_, 210.0);
+    bodyGlow.setColorAt(0.0, QColor(255, 255, 255, qRound((dark ? 16 : 34) * intensity)));
+    bodyGlow.setColorAt(0.55, QColor(255, 255, 255, qRound((dark ? 6 : 12) * intensity)));
+    bodyGlow.setColorAt(1.0, Qt::transparent);
+    p.setPen(Qt::NoPen);
+    p.setBrush(bodyGlow);
+    p.drawRoundedRect(bounds, radius, radius);
+
+    // Soft spotlight specular rim along card glass edge
+    QRadialGradient edgeGlow(cursor_, 185.0);
+    edgeGlow.setColorAt(0.0, QColor(255, 255, 255, qRound((dark ? 102 : 210) * intensity)));
+    edgeGlow.setColorAt(0.55, QColor(255, 255, 255, qRound((dark ? 32 : 76) * intensity)));
+    edgeGlow.setColorAt(1.0, Qt::transparent);
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QBrush(edgeGlow), 1.15));
+    p.drawRoundedRect(bounds, radius, radius);
+}
+
+NumberFlowLabel::NumberFlowLabel(QString suffix, QWidget *parent)
+    : QWidget(parent), suffix_(std::move(suffix)) {
+    setObjectName("percentage");
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    setValue(0, false);
+}
+
+NumberFlowLabel::~NumberFlowLabel() {
+    if (auto *clock = SpringClock::instance(false)) clock->remove(this);
+}
+
+void NumberFlowLabel::wakePhysics() {
+    if (physicsActive_) return;
+    if (auto *clock = SpringClock::instance()) {
+        physicsActive_ = true;
+        clock->add(this, [this](qreal dt) {
+            stepPhysics(dt);
+            return physicsActive_;
+        });
+    }
+}
+
+void NumberFlowLabel::stepPhysics(qreal dt) {
+    bool anyActive = false;
+    for (auto &d : digits_) {
+        if (d.roll.step(dt, 0.002)) anyActive = true;
+    }
+    physicsActive_ = anyActive;
+    update();
+}
+
+void NumberFlowLabel::setValue(int value, bool animated) {
+    if (initialized_ && value == value_) return;
+    const int oldValue = value_;
+    value_ = value;
+    const bool useMotion = initialized_ && animated && isVisible() && !highContrast() && settingsMotionAllowed();
+    initialized_ = true;
+
+    const QString text = QString::number(qMax(0, value));
+    const int dir = value >= oldValue ? 1 : -1;
+    QList<Digit> next(text.size());
+
+    // Align digits from the least-significant (right) side so units/tens roll smoothly and '%' never shifts.
+    const int oldCount = digits_.size();
+    const int newCount = text.size();
+    bool needSpring = false;
+    for (int i = 0; i < newCount; ++i) {
+        const int digitVal = text.at(i).unicode() - '0';
+        const int fromRight = newCount - 1 - i;
+        const int oldIdx = oldCount - 1 - fromRight;
+        auto &slot = next[i];
+        slot.current = digitVal;
+        slot.direction = dir;
+        if (useMotion && oldIdx >= 0) {
+            const auto &prev = digits_.at(oldIdx);
+            if (prev.current != digitVal) {
+                slot.previous = prev.current;
+                slot.roll.value = 0.0;
+                slot.roll.target = 1.0;
+                slot.roll.velocity = 0.0;
+                needSpring = true;
+            } else {
+                slot.previous = digitVal;
+                slot.roll.snap(1.0);
+            }
+        } else if (useMotion) {
+            slot.previous = 0;
+            slot.roll.value = 0.0;
+            slot.roll.target = 1.0;
+            slot.roll.velocity = 0.0;
+            needSpring = true;
+        } else {
+            slot.previous = digitVal;
+            slot.roll.snap(1.0);
+        }
+    }
+    digits_ = std::move(next);
+    setAccessibleName(text + suffix_);
+    if (needSpring) wakePhysics();
+    update();
+}
+
+QSize NumberFlowLabel::sizeHint() const {
+    QFont f = font();
+    f.setWeight(QFont::DemiBold);
+    const QFontMetrics fm(f);
+    int maxDigit = 0;
+    for (int d = 0; d <= 9; ++d)
+        maxDigit = qMax(maxDigit, fm.horizontalAdvance(QChar('0' + d)));
+    const int width = qMax(48, maxDigit * 3 + fm.horizontalAdvance(suffix_) + 4);
+    return QSize(width, fm.height() + 4);
+}
+
+void NumberFlowLabel::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    QFont f = font();
+    f.setWeight(QFont::DemiBold);
+    p.setFont(f);
+    const QFontMetrics fm(f);
+
+    const auto *pane = findGlassPane(this);
+    const auto c = currentThemeColors(pane ? pane->glassStyle() : GlassStyle::Crystal);
+    const QColor ink = highContrast() ? palette().windowText().color() : c.ink;
+
+    int digitW = 0;
+    for (int d = 0; d <= 9; ++d)
+        digitW = qMax(digitW, fm.horizontalAdvance(QChar('0' + d)));
+    const int suffixW = fm.horizontalAdvance(suffix_);
+    const int totalW = int(digits_.size()) * digitW + suffixW;
+    const int startX = width() - totalW;
+    const qreal slotH = fm.height() + 2.0;
+    const qreal topY = (height() - slotH) * 0.5;
+    const qreal travel = slotH * 0.88;
+
+    p.save();
+    p.setClipRect(QRectF(0, topY - 1.0, width(), slotH + 2.0));
+    for (int i = 0; i < digits_.size(); ++i) {
+        const auto &d = digits_.at(i);
+        const qreal t = std::clamp(d.roll.value, 0.0, 1.0);
+        const QRectF cell(startX + i * digitW, topY, digitW, slotH);
+        if (t < 0.998) {
+            const qreal outOpacity = std::pow(1.0 - t, 1.35);
+            const qreal outY = -d.direction * travel * t;
+            p.setPen(withAlpha(ink, qRound(ink.alpha() * outOpacity)));
+            p.drawText(cell.translated(0, outY), Qt::AlignCenter, QString::number(d.previous));
+
+            const qreal inOpacity = std::pow(t, 0.85);
+            const qreal inY = d.direction * travel * (1.0 - t);
+            p.setPen(withAlpha(ink, qRound(ink.alpha() * inOpacity)));
+            p.drawText(cell.translated(0, inY), Qt::AlignCenter, QString::number(d.current));
+        } else {
+            p.setPen(ink);
+            p.drawText(cell, Qt::AlignCenter, QString::number(d.current));
+        }
+    }
+    p.setPen(ink);
+    p.drawText(QRectF(startX + digits_.size() * digitW, topY, suffixW, slotH),
+               Qt::AlignCenter, suffix_);
+    p.restore();
+}
+
 VideoLabel::VideoLabel() {
     setTextFormat(Qt::PlainText);
     setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -733,42 +1147,97 @@ GlassButton::GlassButton(const QString &text) : QPushButton(text) {
     setAutoDefault(false);
     setAttribute(Qt::WA_Hover);
     setAttribute(Qt::WA_MacShowFocusRect, false);
-    connect(&depth_, &QVariantAnimation::valueChanged, this, [this] {
-        update();
-        if (auto *pane = findGlassPane(this)) {
-            if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
-        }
+    connect(this, &QPushButton::pressed, this, [this] {
+        press_.target = 1.0;
+        wakePhysics();
     });
-    connect(this, &QPushButton::pressed, this, [this] { animateTo(-1); });
-    connect(this, &QPushButton::released, this, [this] { animateTo(underMouse() ? 1 : 0); });
+    connect(this, &QPushButton::released, this, [this] {
+        press_.target = 0.0;
+        hover_.target = underMouse() ? 1.0 : 0.0;
+        if (!underMouse()) {
+            offsetX_.target = 0.0;
+            offsetY_.target = 0.0;
+        }
+        wakePhysics();
+    });
 }
 
 GlassButton::GlassButton(const QString &text, QIcon::ThemeIcon icon) : GlassButton(text) {
     setIcon(QIcon::fromTheme(icon));
 }
 
-void GlassButton::animateTo(qreal target) {
-    const qreal from = depth_.currentValue().toReal();
-    depth_.stop();
-    depth_.setStartValue(from);
-    depth_.setEndValue(target);
-    depth_.setDuration(settingsMotionAllowed() ? (target < 0 ? 90 : (target > 0 ? 180 : 210)) : 0);
-    depth_.setEasingCurve(QEasingCurve::OutCubic);
-    depth_.start();
+GlassButton::~GlassButton() {
+    if (auto *clock = SpringClock::instance(false)) clock->remove(this);
+}
+
+void GlassButton::wakePhysics() {
+    if (!settingsMotionAllowed() || highContrast()) {
+        hover_.snap(hover_.target);
+        press_.snap(press_.target);
+        offsetX_.snap(0.0);
+        offsetY_.snap(0.0);
+        update();
+        if (auto *pane = findGlassPane(this)) {
+            if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+        }
+        return;
+    }
+    if (physicsActive_) return;
+    if (auto *clock = SpringClock::instance()) {
+        physicsActive_ = true;
+        clock->add(this, [this](qreal dt) {
+            stepPhysics(dt);
+            return physicsActive_;
+        });
+    }
+}
+
+void GlassButton::stepPhysics(qreal dt) {
+    bool active = false;
+    active |= hover_.step(dt, 0.002);
+    active |= press_.step(dt, 0.002);
+    active |= offsetX_.step(dt, 0.02);
+    active |= offsetY_.step(dt, 0.02);
+    physicsActive_ = active;
+    update();
+    if (auto *pane = findGlassPane(this)) {
+        if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+    }
+}
+
+void GlassButton::updateMagneticTarget(const QPointF &pos) {
+    if (!settingsMotionAllowed() || width() <= 0 || height() <= 0) {
+        offsetX_.target = 0.0;
+        offsetY_.target = 0.0;
+        return;
+    }
+    const qreal nx = std::clamp((pos.x() - width() * 0.5) / (width() * 0.5), -1.0, 1.0);
+    const qreal ny = std::clamp((pos.y() - height() * 0.5) / (height() * 0.5), -1.0, 1.0);
+    // Subtle magnetic elasticity inspired by rdev/liquid-glass-react (never blurs typography).
+    offsetX_.target = nx * 1.6;
+    offsetY_.target = ny * 1.1;
 }
 
 bool GlassButton::event(QEvent *event) {
     if (event->type() == QEvent::HoverMove && isEnabled() && !highContrast()) {
         const auto position = static_cast<QHoverEvent *>(event)->position();
-        if ((position - highlight_).manhattanLength() >= 1.5 && settingsMotionAllowed()) {
+        if ((position - highlight_).manhattanLength() >= 1.2) {
             highlight_ = position;
+            updateMagneticTarget(position);
+            wakePhysics();
             update();
         }
-    } else if (event->type() == QEvent::HoverEnter && isEnabled() && !isDown()) {
+    } else if (event->type() == QEvent::HoverEnter && isEnabled()) {
         highlight_ = static_cast<QHoverEvent *>(event)->position();
-        animateTo(1);
-    } else if (event->type() == QEvent::HoverLeave && !isDown()) {
-        animateTo(0);
+        hover_.target = 1.0;
+        updateMagneticTarget(highlight_);
+        wakePhysics();
+    } else if (event->type() == QEvent::HoverLeave) {
+        hover_.target = 0.0;
+        offsetX_.target = 0.0;
+        offsetY_.target = 0.0;
+        if (!isDown()) press_.target = 0.0;
+        wakePhysics();
     }
     return QPushButton::event(event);
 }
@@ -789,13 +1258,14 @@ void GlassButton::paintEvent(QPaintEvent *event) {
     const bool primary = objectName() == "primary";
     const bool danger = objectName() == "danger";
     const bool quiet = objectName() == "quiet" || danger;
-    const qreal depth = isEnabled() ? depth_.currentValue().toReal() : 0.;
-    const qreal press = qMax(0., -depth);
-    const qreal glow = qMax(0., depth);
+    const qreal press = isEnabled() ? std::clamp(press_.value, 0.0, 1.0) : 0.0;
+    const qreal glow = isEnabled() ? std::clamp(hover_.value, 0.0, 1.0) : 0.0;
+    const QPointF mag = (isEnabled() && !quiet) ? QPointF(offsetX_.value, offsetY_.value) : QPointF();
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    // Keep text sharp on hover (no scaling distortion); only softly depress when pressed.
+    // Magnetic cursor pull + crisp press depression (no hover scaling so fonts stay 100% sharp).
+    if (!mag.isNull()) p.translate(mag);
     if (press > 0.001) {
         const qreal sx = 1.0 - (frosted ? 0.016 : 0.020) * press;
         const qreal sy = 1.0 - (frosted ? 0.022 : 0.028) * press;
@@ -805,26 +1275,26 @@ void GlassButton::paintEvent(QPaintEvent *event) {
     }
     if (!isEnabled()) p.setOpacity(0.54);
 
-    const QRectF box = QRectF(rect()).adjusted(1.5, 1.5, -1.5, -1.5);
+    const QRectF box = QRectF(rect()).adjusted(2.0, 1.5, -2.0, -1.5);
     const qreal r = box.height() * 0.5;
-    const QPointF focal = glow > 0.001 ? highlight_ : QPointF(box.center().x(), box.top());
+    const QPointF focal = glow > 0.001 ? (highlight_ - mag) : QPointF(box.center().x(), box.top());
 
     if (quiet) {
-        if (glow > 0 || press > 0) {
+        const qreal strength = qMax(glow, press);
+        if (strength > 0.001) {
             p.save();
-            const qreal strength = qMin(1.0, qAbs(depth));
             QColor tint = danger
                 ? withAlpha(c.danger, dark ? qRound(44 * strength) : qRound(26 * strength))
                 : (dark ? QColor(255, 255, 255, qRound(26 * strength))
-                        : QColor(255, 255, 255, qRound(112 * strength)));
+                        : QColor(255, 255, 255, qRound(114 * strength)));
             QColor rim = danger
                 ? withAlpha(c.danger, dark ? qRound(82 * strength) : qRound(66 * strength))
                 : (dark ? QColor(255, 255, 255, qRound(56 * strength))
-                        : QColor(255, 255, 255, qRound(196 * strength)));
+                        : QColor(255, 255, 255, qRound(202 * strength)));
             p.setBrush(tint);
             p.setPen(QPen(rim, 1.0));
             p.drawRoundedRect(box, r, r);
-            if (glow > 0) {
+            if (glow > 0.001) {
                 QRadialGradient caustic(focal, qMax(box.width() * 0.5, box.height() * 1.5));
                 caustic.setColorAt(0.0, QColor(255, 255, 255, qRound((dark ? 44 : 88) * glow)));
                 caustic.setColorAt(1.0, Qt::transparent);
@@ -836,16 +1306,15 @@ void GlassButton::paintEvent(QPaintEvent *event) {
         }
     } else {
         p.save();
-        // Elevation shadow (softly blooms on hover; on native glass add only subtle extra float on hover)
         if (!nativeGlass) {
             const QColor shadowColor = primary
                 ? scaleAlpha(c.primaryGlow, 0.72)
                 : QColor(18, 28, 48, dark ? 52 : (frosted ? 26 : 22));
             drawGlassShadow(p, box, r, shadowColor, glow * (1.0 - press));
-            drawBackdropRefraction(p, this, pane, box, r, frosted ? 1.04 : 1.12,
-                                   pane && pane->translucent()
-                                       ? (frosted ? 0.28 : 0.56)
-                                       : (frosted ? 0.44 : 0.88));
+            drawSdfLiquidRefraction(p, this, pane, box, r, frosted ? 0.55 : 1.0,
+                                    pane && pane->translucent()
+                                        ? (frosted ? 0.30 : 0.60)
+                                        : (frosted ? 0.46 : 0.90));
         } else if (glow > 0.001) {
             const QColor hoverShadow = primary
                 ? scaleAlpha(c.primaryGlow, 0.55 * glow)
@@ -853,9 +1322,7 @@ void GlassButton::paintEvent(QPaintEvent *event) {
             drawGlassShadow(p, box, r, hoverShadow, glow * (1.0 - press));
         }
 
-        // Base translucent body
         if (primary) {
-            // Soft, muted iOS Liquid Glass jewel fill (no harsh neon, no double-opaque stacking on macOS 26)
             const qreal fillScale = nativeGlass ? (frosted ? 0.42 : 0.24) : (frosted ? 0.90 : 0.80);
             QLinearGradient glaze(box.topLeft(), box.bottomLeft());
             glaze.setColorAt(0.0, withAlpha(c.primaryTop, qRound(235 * fillScale)));
@@ -864,7 +1331,6 @@ void GlassButton::paintEvent(QPaintEvent *event) {
             p.setBrush(glaze);
             p.drawRoundedRect(box, r, r);
         } else if (!nativeGlass) {
-            // Airy, soft translucent crystal (never harsh solid white) vs grounded velvety frost
             QLinearGradient fill(box.topLeft(), box.bottomLeft());
             if (frosted) {
                 fill.setColorAt(0.0, dark ? QColor(64, 72, 88, 168) : QColor(255, 255, 255, 196));
@@ -878,7 +1344,6 @@ void GlassButton::paintEvent(QPaintEvent *event) {
             p.setBrush(fill);
             p.drawRoundedRect(box, r, r);
         } else if (frosted) {
-            // Subtle velvety veil over native regular glass in Gallery
             QLinearGradient veil(box.topLeft(), box.bottomLeft());
             veil.setColorAt(0.0, dark ? QColor(255, 255, 255, 24) : QColor(255, 255, 255, 86));
             veil.setColorAt(1.0, dark ? QColor(255, 255, 255, 12) : QColor(246, 249, 254, 62));
@@ -887,10 +1352,8 @@ void GlassButton::paintEvent(QPaintEvent *event) {
             p.drawRoundedRect(box, r, r);
         }
 
-        // Physical Liquid Glass optical dome, cursor caustic, bevel rim & cursor specular highlight
         drawLiquidGlassOptics(p, box, r, focal, glow, dark, primary, nativeGlass, frosted);
 
-        // Press feedback
         if (press > 0.001) {
             p.setPen(Qt::NoPen);
             p.setBrush(dark ? QColor(0, 0, 0, qRound(30 * press))
@@ -927,18 +1390,52 @@ GlassSwitch::GlassSwitch(const QString &label) : QCheckBox(label) {
     setAttribute(Qt::WA_Hover);
     setAttribute(Qt::WA_MacShowFocusRect, false);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    transition_.setDuration(175);
-    transition_.setEasingCurve(QEasingCurve::OutCubic);
-    connect(&transition_, &QVariantAnimation::valueChanged, this, [this] { update(); });
     connect(this, &QCheckBox::toggled, this, [this](bool on) {
-        const qreal from = transition_.state() == QAbstractAnimation::Running
-            ? transition_.currentValue().toReal() : (on ? 0. : 1.);
-        transition_.stop();
-        if (!isVisible() || highContrast() || !settingsMotionAllowed()) return;
-        transition_.setStartValue(from);
-        transition_.setEndValue(on ? 1. : 0.);
-        transition_.start();
+        progress_.target = on ? 1.0 : 0.0;
+        if (!isVisible() || highContrast() || !settingsMotionAllowed()) {
+            progress_.snap(progress_.target);
+            update();
+        } else {
+            wakePhysics();
+        }
     });
+    connect(this, &QAbstractButton::pressed, this, [this] {
+        squash_.target = 1.0;
+        wakePhysics();
+    });
+    connect(this, &QAbstractButton::released, this, [this] {
+        squash_.target = 0.0;
+        wakePhysics();
+    });
+}
+
+GlassSwitch::~GlassSwitch() {
+    if (auto *clock = SpringClock::instance(false)) clock->remove(this);
+}
+
+void GlassSwitch::wakePhysics() {
+    if (!settingsMotionAllowed() || highContrast()) {
+        progress_.snap(progress_.target);
+        squash_.snap(squash_.target);
+        update();
+        return;
+    }
+    if (physicsActive_) return;
+    if (auto *clock = SpringClock::instance()) {
+        physicsActive_ = true;
+        clock->add(this, [this](qreal dt) {
+            stepPhysics(dt);
+            return physicsActive_;
+        });
+    }
+}
+
+void GlassSwitch::stepPhysics(qreal dt) {
+    bool active = false;
+    active |= progress_.step(dt, 0.002);
+    active |= squash_.step(dt, 0.002);
+    physicsActive_ = active;
+    update();
 }
 
 QSize GlassSwitch::sizeHint() const {
@@ -974,8 +1471,8 @@ void GlassSwitch::paintEvent(QPaintEvent *event) {
     p.setPen(c.ink);
     p.drawText(labelRect, Qt::AlignLeading | Qt::AlignVCenter, text());
 
-    qreal t = transition_.state() == QAbstractAnimation::Running && settingsMotionAllowed()
-        ? transition_.currentValue().toReal() : (isChecked() ? 1. : 0.);
+    qreal t = std::clamp(progress_.value, 0.0, 1.0);
+    const qreal sq = std::clamp(squash_.value, 0.0, 1.0);
     const QRectF track = QStyle::visualRect(layoutDirection(), rect(),
                                            QRect(width() - 42, (height() - 23) / 2, 40, 23));
     const qreal trackRadius = track.height() * 0.5;
@@ -1001,8 +1498,9 @@ void GlassSwitch::paintEvent(QPaintEvent *event) {
     }
 
     if (isRightToLeft()) t = 1.0 - t;
-    const qreal knobWidth = isDown() ? 22.0 : 18.0;
-    const qreal knobHeight = 18.0;
+    const qreal velocityStretch = qMin(3.2, std::abs(progress_.velocity) * 0.45);
+    const qreal knobWidth = 18.0 + 4.0 * sq + velocityStretch;
+    const qreal knobHeight = 18.0 - 0.8 * sq;
     const QRectF thumb(track.left() + 2.5 + t * (track.width() - 5.0 - knobWidth),
                        track.top() + (track.height() - knobHeight) * 0.5, knobWidth, knobHeight);
     const qreal thumbRadius = knobHeight * 0.5;
@@ -1022,38 +1520,14 @@ ScopeBar::ScopeBar(QButtonGroup &group, QWidget *parent, int current, const QStr
     setObjectName("scope");
     setAttribute(Qt::WA_Hover);
     setMouseTracking(true);
-    slide_.setDuration(255);
-    slide_.setEasingCurve(QEasingCurve::InOutCubic);
-    connect(&slide_, &QVariantAnimation::valueChanged, this, [this] {
-        if (slide_.state() == QAbstractAnimation::Running && (highContrast() || !settingsMotionAllowed()))
-            slide_.stop();
-        update();
-        if (auto *pane = findGlassPane(this)) {
-            if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
-        }
-    });
-    connect(&selectedHover_, &QVariantAnimation::valueChanged, this, [this] { update(); });
-    connect(&itemHover_, &QVariantAnimation::valueChanged, this, [this] { update(); });
     connect(&group, &QButtonGroup::buttonToggled, this, [this](QAbstractButton *button, bool on) {
         if (!on) return;
-        const bool animate = selected_ && isVisible() && !highContrast() && settingsMotionAllowed();
-        if (animate) {
-            const auto from = slide_.state() == QAbstractAnimation::Running
-                ? slide_.currentValue().toRectF() : QRectF(selected_->geometry());
-            slide_.stop();
-            slide_.setStartValue(from);
-            slide_.setEndValue(QRectF(button->geometry()));
-            slide_.start();
-        } else {
-            slide_.stop();
-        }
+        const bool animate = selected_ && initialized_ && isVisible() && !highContrast() && settingsMotionAllowed();
         selected_ = button;
-        animateHover(selectedHover_, hovered_ == selected_ ? 1.0 : 0.0);
-        animateHover(itemHover_, hovered_ && hovered_ != selected_ ? 1.0 : 0.0);
-        update();
-        if (auto *pane = findGlassPane(this)) {
-            if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
-        }
+        targetSelected(animate);
+        selectedHover_.target = (hovered_ == selected_) ? 1.0 : 0.0;
+        itemHover_.target = (hovered_ && hovered_ != selected_) ? 1.0 : 0.0;
+        wakePhysics();
     });
     auto *row = new QHBoxLayout(this);
     row->setContentsMargins(4, 4, 4, 4);
@@ -1072,28 +1546,99 @@ ScopeBar::ScopeBar(QButtonGroup &group, QWidget *parent, int current, const QStr
     }
 }
 
-void ScopeBar::animateHover(QVariantAnimation &anim, qreal target) {
-    const qreal from = anim.currentValue().toReal();
-    anim.stop();
-    anim.setStartValue(from);
-    anim.setEndValue(target);
-    anim.setDuration(settingsMotionAllowed() ? (target > from ? 170 : 200) : 0);
-    anim.setEasingCurve(QEasingCurve::OutCubic);
-    anim.start();
+ScopeBar::~ScopeBar() {
+    if (auto *clock = SpringClock::instance(false)) clock->remove(this);
+}
+
+void ScopeBar::snapToSelected() {
+    if (!selected_ || selected_->geometry().isEmpty()) return;
+    const QRectF g = selected_->geometry();
+    leftEdge_.snap(g.left());
+    rightEdge_.snap(g.right());
+    initialized_ = true;
+}
+
+void ScopeBar::targetSelected(bool animate) {
+    if (!selected_ || selected_->geometry().isEmpty()) return;
+    const QRectF g = selected_->geometry();
+    if (!animate || !initialized_) {
+        snapToSelected();
+        update();
+        if (auto *pane = findGlassPane(this)) {
+            if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+        }
+        return;
+    }
+    // Dual-spring liquid droplet physics: leading edge dashes ahead while trailing edge stretches and snaps in.
+    const bool movingRight = g.left() >= leftEdge_.value;
+    if (movingRight) {
+        rightEdge_.stiffness = 440.0;
+        rightEdge_.damping = 28.0;
+        leftEdge_.stiffness = 225.0;
+        leftEdge_.damping = 23.0;
+    } else {
+        leftEdge_.stiffness = 440.0;
+        leftEdge_.damping = 28.0;
+        rightEdge_.stiffness = 225.0;
+        rightEdge_.damping = 23.0;
+    }
+    leftEdge_.target = g.left();
+    rightEdge_.target = g.right();
+    wakePhysics();
+}
+
+void ScopeBar::wakePhysics() {
+    if (!settingsMotionAllowed() || highContrast()) {
+        if (selected_ && !selected_->geometry().isEmpty()) snapToSelected();
+        selectedHover_.snap(selectedHover_.target);
+        itemHover_.snap(itemHover_.target);
+        pressSpring_.snap(pressSpring_.target);
+        update();
+        if (auto *pane = findGlassPane(this)) {
+            if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+        }
+        return;
+    }
+    if (physicsActive_) return;
+    if (auto *clock = SpringClock::instance()) {
+        physicsActive_ = true;
+        clock->add(this, [this](qreal dt) {
+            stepPhysics(dt);
+            return physicsActive_;
+        });
+    }
+}
+
+void ScopeBar::stepPhysics(qreal dt) {
+    bool active = false;
+    if (initialized_) {
+        active |= leftEdge_.step(dt, 0.08);
+        active |= rightEdge_.step(dt, 0.08);
+    }
+    active |= selectedHover_.step(dt, 0.002);
+    active |= itemHover_.step(dt, 0.002);
+    active |= pressSpring_.step(dt, 0.002);
+    physicsActive_ = active;
+    update();
+    if (auto *pane = findGlassPane(this)) {
+        if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+    }
 }
 
 QRectF ScopeBar::activeLensRect() const {
     if (!selected_) return {};
-    QRectF lens = slide_.state() == QAbstractAnimation::Running
-        ? slide_.currentValue().toRectF() : QRectF(selected_->geometry());
-    if (slide_.state() == QAbstractAnimation::Running && slide_.duration() > 0) {
-        const qreal t = slide_.currentTime() / qreal(slide_.duration());
-        const qreal stretch = 4.0 * t * (1.0 - t);
-        lens = lens.adjusted(-7.0 * stretch, 1.3 * stretch, 7.0 * stretch, -1.3 * stretch)
-                   .intersected(QRectF(rect()).adjusted(2, 2, -2, -2));
-    } else if (pressed_ && hovered_ == selected_) {
-        lens.adjust(1.2, 0.8, -1.2, -0.8);
-    }
+    const QRectF target = selected_->geometry();
+    if (target.isEmpty()) return {};
+    const qreal l = initialized_ ? leftEdge_.value : target.left();
+    const qreal r = initialized_ ? rightEdge_.value : target.right();
+    QRectF lens(qMin(l, r), target.top(), qMax(12.0, std::abs(r - l)), target.height());
+
+    // Volume-preserving subtle vertical squash during rapid horizontal liquid stretch.
+    const qreal stretch = qMax(0.0, lens.width() - target.width());
+    const qreal dy = qMin(2.0, stretch * 0.036);
+    const qreal press = std::clamp(pressSpring_.value, 0.0, 1.0);
+    lens.adjust(1.2 * press, dy + 0.7 * press, -1.2 * press, -dy - 0.7 * press);
+    lens = lens.intersected(QRectF(rect()).adjusted(2.0, 2.0, -2.0, -2.0));
     return lens.adjusted(0.5, 0.5, -0.5, -0.5);
 }
 
@@ -1105,11 +1650,12 @@ bool ScopeBar::eventFilter(QObject *object, QEvent *event) {
             const QPointF mapped = QPointF(button->pos()) + local;
             const bool changedTarget = hovered_ != button;
             hovered_ = button;
-            if (changedTarget || (mapped - hoverPos_).manhattanLength() >= 1.5) {
+            if (changedTarget || (mapped - hoverPos_).manhattanLength() >= 1.2) {
                 hoverPos_ = mapped;
                 if (changedTarget) {
-                    animateHover(selectedHover_, button == selected_ ? 1.0 : 0.0);
-                    animateHover(itemHover_, button != selected_ ? 1.0 : 0.0);
+                    selectedHover_.target = (button == selected_) ? 1.0 : 0.0;
+                    itemHover_.target = (button != selected_) ? 1.0 : 0.0;
+                    wakePhysics();
                 }
                 update();
             }
@@ -1117,37 +1663,38 @@ bool ScopeBar::eventFilter(QObject *object, QEvent *event) {
             if (hovered_ == button) {
                 hovered_.clear();
                 pressed_ = false;
-                animateHover(selectedHover_, 0.0);
-                animateHover(itemHover_, 0.0);
-                if (auto *pane = findGlassPane(this)) {
-                    if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
-                }
+                selectedHover_.target = 0.0;
+                itemHover_.target = 0.0;
+                pressSpring_.target = 0.0;
+                wakePhysics();
             }
         } else if (type == QEvent::MouseButtonPress && button->isEnabled()) {
             pressed_ = true;
-            update();
-            if (auto *pane = findGlassPane(this)) {
-                if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+            if (button == selected_) {
+                pressSpring_.target = 1.0;
+                wakePhysics();
             }
         } else if (type == QEvent::MouseButtonRelease) {
             pressed_ = false;
-            update();
-            if (auto *pane = findGlassPane(this)) {
-                if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
-            }
+            pressSpring_.target = 0.0;
+            wakePhysics();
         }
     }
     return QFrame::eventFilter(object, event);
 }
 
 void ScopeBar::resizeEvent(QResizeEvent *event) {
-    slide_.stop();
     QFrame::resizeEvent(event);
+    snapToSelected();
+    if (auto *pane = findGlassPane(this)) {
+        if (pane->hasNativeGlass(this)) pane->notifyGlassMotion();
+    }
 }
 
 void ScopeBar::paintEvent(QPaintEvent *event) {
     QFrame::paintEvent(event);
     if (highContrast()) return;
+    if (!initialized_ && selected_ && !selected_->geometry().isEmpty()) snapToSelected();
 
     const auto *pane = findGlassPane(this);
     const GlassStyle glassStyle = pane ? pane->glassStyle() : GlassStyle::Crystal;
@@ -1162,8 +1709,7 @@ void ScopeBar::paintEvent(QPaintEvent *event) {
     const QRectF lens = selected_ ? activeLensRect() : QRectF();
     const qreal radius = lens.height() * 0.5;
 
-    // 1. Quiet, recessed trough keeps the floating Liquid Glass thumb as the visual hero.
-    // Cut out the active native-glass droplet so the trough never dims the live NSGlassEffectView below.
+    // 1. Quiet, recessed trough; cut out active native-glass droplet so trough never dims live NSGlassEffectView.
     const QRectF trough = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     const qreal troughRadius = trough.height() * 0.5;
     painter.save();
@@ -1180,16 +1726,16 @@ void ScopeBar::paintEvent(QPaintEvent *event) {
     painter.restore();
 
     // 2. Soft pre-selection mist bubble when hovering an unselected segment.
-    const qreal idleHover = itemHover_.currentValue().toReal();
-    if (hovered_ && hovered_ != selected_ && idleHover > 0.001) {
+    const qreal idleHover = std::clamp(itemHover_.value, 0.0, 1.0);
+    if (hovered_ && hovered_ != selected_ && idleHover > 0.002) {
         const QRectF preview = QRectF(hovered_->geometry()).adjusted(1.0, 1.0, -1.0, -1.0);
         const qreal pr = preview.height() * 0.5;
         painter.save();
-        painter.setPen(QPen(QColor(255, 255, 255, qRound((dark ? 44 : 138) * idleHover)), 0.9));
-        painter.setBrush(QColor(255, 255, 255, qRound((dark ? 20 : 62) * idleHover)));
+        painter.setPen(QPen(QColor(255, 255, 255, qRound((dark ? 44 : 142) * idleHover)), 0.9));
+        painter.setBrush(QColor(255, 255, 255, qRound((dark ? 22 : 66) * idleHover)));
         painter.drawRoundedRect(preview, pr, pr);
         QRadialGradient shimmer(hoverPos_, qMax(preview.width() * 0.5, preview.height() * 1.4));
-        shimmer.setColorAt(0.0, QColor(255, 255, 255, qRound((dark ? 32 : 76) * idleHover)));
+        shimmer.setColorAt(0.0, QColor(255, 255, 255, qRound((dark ? 36 : 82) * idleHover)));
         shimmer.setColorAt(1.0, Qt::transparent);
         painter.setPen(Qt::NoPen);
         painter.setBrush(shimmer);
@@ -1197,21 +1743,20 @@ void ScopeBar::paintEvent(QPaintEvent *event) {
         painter.restore();
     }
 
-    if (!selected_) return;
+    if (!selected_ || lens.isEmpty()) return;
 
-    // 3. Floating Liquid Glass selected capsule (backed by live moving NSGlassEffectView on macOS 26).
-    const qreal hover = selectedHover_.currentValue().toReal();
+    // 3. Floating Liquid Glass selected droplet (hardware NSGlassEffectView on macOS 26, SDF lens on Qt fallback).
+    const qreal hover = std::clamp(selectedHover_.value, 0.0, 1.0);
     const QPointF focal = hover > 0.001 ? hoverPos_ : QPointF(lens.center().x(), lens.top());
 
     if (!nativeGlass) {
         drawGlassShadow(painter, lens, radius,
                         QColor(18, 28, 48, dark ? 56 : (frosted ? 26 : 22)), hover);
-        drawBackdropRefraction(painter, this, pane, lens, radius, frosted ? 1.05 : 1.14,
-                               pane && pane->translucent()
-                                   ? (frosted ? 0.30 : 0.62)
-                                   : (frosted ? 0.48 : 0.92));
+        drawSdfLiquidRefraction(painter, this, pane, lens, radius, frosted ? 0.6 : 1.12,
+                                pane && pane->translucent()
+                                    ? (frosted ? 0.30 : 0.64)
+                                    : (frosted ? 0.48 : 0.92));
 
-        // Soft, airy Liquid Glass body — luminous and translucent instead of harsh opaque white.
         QLinearGradient body(lens.topLeft(), lens.bottomLeft());
         if (frosted) {
             if (dark) {

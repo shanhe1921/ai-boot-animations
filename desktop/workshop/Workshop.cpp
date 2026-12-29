@@ -138,8 +138,7 @@ public:
         heading->setObjectName("title");
         layout->addWidget(heading);
         auto section = [layout](const QString &title, QWidget *action = nullptr) {
-            auto *card = new QFrame;
-            card->setObjectName("card");
+            auto *card = new GlassCard;
             auto *body = new QVBoxLayout(card);
             body->setContentsMargins(16, 13, 16, 14);
             body->setSpacing(10);

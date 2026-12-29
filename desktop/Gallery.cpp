@@ -214,8 +214,7 @@ public:
         layout->addLayout(header);
         auto *panes = new QHBoxLayout;
         panes->setSpacing(16);
-        auto *collection = new QFrame;
-        collection->setObjectName("card");
+        auto *collection = new GlassCard;
         collection->setMinimumWidth(286);
         auto *listLayout = new QVBoxLayout(collection);
         listLayout->setContentsMargins(6, 6, 6, 6);
@@ -225,8 +224,7 @@ public:
         empty->hide();
         listLayout->addWidget(empty);
         panes->addWidget(collection, 5);
-        auto *inspector = new QFrame;
-        inspector->setObjectName("card");
+        auto *inspector = new GlassCard;
         auto *details = new QVBoxLayout(inspector);
         details->setContentsMargins(10, 10, 10, 12);
         details->setSpacing(10);

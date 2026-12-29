@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "../platform.h"
+#include <QRegion>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -136,6 +137,13 @@ struct LayerWindow {
     pid_t owner;
     quintptr id;
     QRect bounds;
+    size_t order;
+};
+
+struct OverlayPanel {
+    quintptr targetId;
+    int level;
+    size_t order;
 };
 
 class MacMonitor final : public Monitor {
@@ -180,24 +188,36 @@ public:
             NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
                 kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
             std::vector<LayerWindow> layers;
+            std::vector<OverlayPanel> panels;
             layers.reserve(list.count);
+            size_t order = 0;
             for (NSDictionary *entry in list) {
-                if ([entry[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
-                pid_t pid = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+                const size_t currentOrder = order++;
+                const int windowLayer = [entry[(__bridge NSString *)kCGWindowLayer] intValue];
+                const pid_t pid = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
                 if ([entry[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
-                auto windowNumber = [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+                const auto windowNumber = [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
                 if (pid == ownPid) {
-                    // Ignore our video panels, but keep settings and the wallpaper browser above them.
+                    // Track our video panels by their bound target window ID so we can detect Z-order leakage.
                     NSWindow *ownWindow = [NSApp windowWithWindowNumber:windowNumber];
-                    if (!ownWindow || (ownWindow.styleMask & NSWindowStyleMaskNonactivatingPanel)) continue;
+                    if (!ownWindow || (ownWindow.styleMask & NSWindowStyleMaskNonactivatingPanel)) {
+                        NSString *ident = ownWindow.identifier;
+                        if ([ident hasPrefix:@"boot-overlay-"]) {
+                            const auto targetId = static_cast<quintptr>([[ident substringFromIndex:13] longLongValue]);
+                            if (targetId) panels.push_back({targetId, windowLayer, currentOrder});
+                        }
+                        continue;
+                    }
                 }
+                if (windowLayer != 0) continue;
                 CGRect r;
                 if (!CGRectMakeWithDictionaryRepresentation(
                         (__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds], &r)) continue;
                 // Quartz measures from the top of the primary screen, AppKit from the bottom.
                 layers.push_back({pid, windowNumber,
                                   QRect(qRound(r.origin.x), qRound(height - CGRectGetMaxY(r)),
-                                        qRound(r.size.width), qRound(r.size.height))});
+                                        qRound(r.size.width), qRound(r.size.height)),
+                                  currentOrder});
             }
             for (App app : apps) {
                 auto &window = result[index(app)];
@@ -206,21 +226,42 @@ public:
                 window.focused = window.pid == front;
                 window.dragging = dragging;
                 qint64 largest = 0;
-                for (const auto &layer : layers) {
+                size_t targetIdx = layers.size();
+                for (size_t i = 0; i < layers.size(); ++i) {
+                    const auto &layer = layers[i];
                     if (layer.owner != window.pid || layer.bounds.width() < 300 || layer.bounds.height() < 200) continue;
                     const qint64 area = qint64(layer.bounds.width()) * layer.bounds.height();
                     if (area <= largest) continue;
                     largest = area;
                     window.id = layer.id;
                     window.bounds = layer.bounds;
+                    targetIdx = i;
                 }
                 if (!window.id) continue;
                 window.covered = !window.focused && now < observer->lowerUntil;
-                for (const auto &layer : layers) {
-                    if (layer.id == window.id) break;
-                    if (layer.owner != window.pid && layer.bounds.intersects(window.bounds)) {
-                        window.covered = true;
-                        break;
+                QRegion exposed(window.bounds);
+                size_t deepestBlockerOrder = 0;
+                bool hasBlocker = false;
+                for (size_t i = 0; i < targetIdx; ++i) {
+                    const auto &layer = layers[i];
+                    if (layer.owner == window.pid || !layer.bounds.intersects(window.bounds)) continue;
+                    window.covered = true;
+                    exposed -= layer.bounds;
+                    // Larger order index means closer to target (deeper among windows above target).
+                    // If our overlay sits above even the lowest blocker, it is covering another app.
+                    if (!hasBlocker || layer.order > deepestBlockerOrder) {
+                        deepestBlockerOrder = layer.order;
+                        hasBlocker = true;
+                    }
+                }
+                window.occluded = hasBlocker && exposed.isEmpty();
+                if (hasBlocker && !window.occluded) {
+                    for (const auto &panel : panels) {
+                        if (panel.targetId != window.id) continue;
+                        if (panel.level > 0 || panel.order < deepestBlockerOrder) {
+                            window.misplaced = true;
+                            break;
+                        }
                     }
                 }
             }

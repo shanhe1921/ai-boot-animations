@@ -86,7 +86,8 @@ void Controller::refresh() {
         t.last = w;
         if (!t.playback.active()) continue;
 #ifdef Q_OS_MACOS
-        schedule(t.playback.tracksGeometry() ? 500 : 2000);
+        if (w.misplaced) schedule(100);
+        else schedule(t.playback.tracksGeometry() ? 500 : 2000);
 #else
         // WinEvents cover movement, focus and minimization. Check for missed events.
         schedule(2000);

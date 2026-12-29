@@ -168,8 +168,9 @@ void Playback::loadLoop() {
     loop_->setInteractive(false);
     loop_->setVolume(0);
     applyOpacity(opacity_);
-    loop_->setPlaying(inLoop_ && !sleeping_ &&
-                      ((window_.id && window_.focused) || profile_.inactive == Inactive::Continue));
+    const bool visible = !sleeping_ && !window_.occluded && tracksGeometry();
+    loop_->setPlaying(inLoop_ && visible &&
+                      (window_.focused || profile_.inactive == Inactive::Continue));
 }
 
 void Playback::loopFailed() {
@@ -216,14 +217,14 @@ bool Playback::tracksGeometry() const {
 void Playback::display() {
     if (!active_) return;
     const bool focused = window_.id && window_.focused;
-    const bool visible = !sleeping_ && tracksGeometry();
+    const bool visible = !sleeping_ && !window_.occluded && tracksGeometry();
     if (intro_) {
         if (visible) intro_->place(window_);
         intro_->setPlaying(!inLoop_ && visible);
         intro_->show(visible && introReady_);
     }
     if (!inLoop_) return;
-    const bool play = !sleeping_ && (focused || profile_.inactive == Inactive::Continue);
+    const bool play = visible && (focused || profile_.inactive == Inactive::Continue);
     if (!visible && intro_) {
         skipFade_.stop();
         intro_.reset();

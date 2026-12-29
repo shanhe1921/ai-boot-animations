@@ -146,10 +146,11 @@ void GlassPane::showEvent(QShowEvent *event) {
                 } else if (const auto *button = dynamic_cast<const GlassButton *>(w)) {
                     const qreal press = button->pressProgress();
                     hover = button->hoverProgress();
-                    // Keep button glass aligned with Qt's inset pill (1.5pt inset on each edge).
-                    x = (pos.x() + 1.5) * sx;
-                    y = (pos.y() + 1.5) * sy;
-                    width = qMax(0.0, w->width() - 3.0) * sx;
+                    const QPointF mag = button->magneticOffset();
+                    // Keep button glass aligned with Qt's inset pill (2.0pt X, 1.5pt Y) + magnetic pull.
+                    x = (pos.x() + 2.0 + mag.x()) * sx;
+                    y = (pos.y() + 1.5 + mag.y()) * sy;
+                    width = qMax(0.0, w->width() - 4.0) * sx;
                     height = qMax(0.0, w->height() - 3.0) * sy;
                     if (press > 0.0001) {
                         const CGFloat scaleX = 1.0 - (frosted ? 0.016 : 0.020) * press;

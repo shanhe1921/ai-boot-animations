@@ -22,7 +22,7 @@
 #endif
 
 namespace {
-const QString title = QStringLiteral("Codex 与 Antigravity 动画");
+const QString title = QStringLiteral("AuraStage");
 const QString service = QStringLiteral("io.github.wynneceles.codex-antigravity-boot-animation");
 #ifdef Q_OS_MACOS
 QString loginPath() {
@@ -52,6 +52,7 @@ bool loginEnabled() {
 bool setLogin(bool enable) {
     QSettings entries(runKey, QSettings::NativeFormat);
     const auto key = QCoreApplication::applicationName();
+    entries.remove(QStringLiteral("CodexAntigravityBootAnimation"));
     if (enable)
         entries.setValue(key, "\"" + QDir::toNativeSeparators(QCoreApplication::applicationFilePath()) + "\" --quiet");
     else entries.remove(key);
@@ -63,7 +64,7 @@ bool setLogin(bool enable) {
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
-    app.setApplicationName("CodexAntigravityBootAnimation");
+    app.setApplicationName("AuraStage");
     app.setApplicationDisplayName(title);
     const QIcon icon(QStringLiteral(":/icons/Cat.png"));
     app.setWindowIcon(icon);
@@ -128,7 +129,7 @@ int main(int argc, char **argv) {
         }
     });
     menu.addSeparator();
-    menu.addAction("退出动画工具", &app, &QApplication::quit);
+    menu.addAction("退出 AuraStage", &app, &QApplication::quit);
     controller.reopen = showSettings;
     controller.report = [&tray](const QString &message) {
         tray.showMessage(title, message, QSystemTrayIcon::Warning);

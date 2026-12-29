@@ -52,17 +52,17 @@ class SettingsWindow final : public QWidget {
     QMetaObject::Connection workAreaChanged, scaleChanged;
     QButtonGroup scope{this};
     QButtonGroup paletteGroup{this};
-    QFrame *videoCard = new QFrame;
-    QFrame *options = new QFrame;
-    QFrame *libraryCard = new QFrame;
-    QFrame *appearanceCard = new QFrame;
+    GlassCard *videoCard = new GlassCard;
+    GlassCard *options = new GlassCard;
+    GlassCard *libraryCard = new GlassCard;
+    GlassCard *appearanceCard = new GlassCard;
     GlassSwitch *intro = new GlassSwitch("启动时播放开屏");
     GlassSwitch *loop = new GlassSwitch("启动时保留循环背景");
     QButtonGroup inactive{this};
     QSlider *opacity = new QSlider(Qt::Horizontal);
     QSlider *volume = new QSlider(Qt::Horizontal);
-    QLabel *opacityText = new QLabel;
-    QLabel *volumeText = new QLabel;
+    NumberFlowLabel *opacityText = new NumberFlowLabel;
+    NumberFlowLabel *volumeText = new NumberFlowLabel;
     VideoRow introRow{VideoRole::Intro, "开屏视频"};
     VideoRow loopRow{VideoRole::Loop, "循环背景"};
     QLabel *directoryLabel = new QLabel;
@@ -76,7 +76,7 @@ class SettingsWindow final : public QWidget {
 
 public:
     explicit SettingsWindow(Controller &c) : controller(c) {
-        setWindowTitle("Codex 与 Antigravity 动画");
+        setWindowTitle("AuraStage");
         setAttribute(Qt::WA_DeleteOnClose);
         setMinimumWidth(572);
         setThemePalette(controller.themePalette());
@@ -365,19 +365,17 @@ private:
         feedback->setVisible(!message.isEmpty());
     }
 
-    void addSlider(QFormLayout *form, const QString &label, QSlider *slider, int max, QLabel *text) {
+    void addSlider(QFormLayout *form, const QString &label, QSlider *slider, int max, NumberFlowLabel *text) {
         auto *row = new QHBoxLayout;
         slider->setRange(0, max);
         slider->setAccessibleName(label);
         slider->setAttribute(Qt::WA_MacShowFocusRect, false);
-        text->setMinimumWidth(48);
-        text->setObjectName("percentage");
-        text->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        text->setMinimumWidth(50);
         row->addWidget(slider);
         row->addWidget(text);
         form->addRow(label, row);
         connect(slider, &QSlider::valueChanged, this, [this, slider, text](int value) {
-            text->setText(QString::number(value) + "%");
+            text->setValue(value, isVisible());
             if (refreshing || scope.checkedId() == 2) return;
             if (slider->isSliderDown()) {
                 const auto app = selectedApps(scope.checkedId()).first();
@@ -487,8 +485,8 @@ private:
             if (auto *option = inactive.button(static_cast<int>(p.inactive))) option->setChecked(true);
             opacity->setValue(qRound(p.opacity * 100));
             volume->setValue(qRound(p.volume * 100));
-            opacityText->setText(QString::number(opacity->value()) + "%");
-            volumeText->setText(QString::number(volume->value()) + "%");
+            opacityText->setValue(opacity->value(), isVisible());
+            volumeText->setValue(volume->value(), isVisible());
         }
         refreshVideos();
         const auto folder = controller.videoDirectory();

@@ -1,4 +1,4 @@
-# Codex 与 Antigravity 动画 · Windows / macOS
+# AuraStage · Windows / macOS
 
 同一套 Qt Widgets 界面和播放逻辑，使用系统视频图层。应用只操作自己的浮层。桌面合并版不附带视频，原来的单应用目录和安装脚本保持独立。应用、窗口和菜单栏或托盘共用猫猫头像。
 
@@ -29,7 +29,7 @@ Steam 下载器只在导入时启动。请使用本版配套的下载器，旧�
 
 ## 从 IntelliJ IDEA 一键运行（macOS）
 
-用 IDEA 打开仓库根目录，先从菜单栏退出已安装的旧版。选择工具栏的 `CodexAntigravityBootAnimation`，点击绿色 ▶。如果项目在添加配置前已经打开，可重新打开项目以加载运行配置。需要启用 IDEA 自带的 [Shell Script 插件](https://www.jetbrains.com/help/idea/run-debug-configuration-shell-script.html)。
+用 IDEA 打开仓库根目录，先从菜单栏退出已安装的旧版。选择工具栏的 `AuraStage`，点击绿色 ▶。如果项目在添加配置前已经打开，可重新打开项目以加载运行配置。需要启用 IDEA 自带的 [Shell Script 插件](https://www.jetbrains.com/help/idea/run-debug-configuration-shell-script.html)。
 
 运行配置调用 [idea-macos.sh](idea-macos.sh)，需要本机的 Xcode、CMake 3.24+ 和 Git。脚本会查找 Qt 6.11 和 .NET 10 SDK，缺少时自动下载并校验 [Qt Base 6.11.3](https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.clang_64/) 和 [微软 .NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)。SDK 缓存在 `build/idea-sdks/`，已校验的压缩包保留在其 `archives/` 子目录，解压失败后重试可复用。Steam 辅助程序首次构建还需访问 GitHub 和 NuGet。
 
@@ -39,7 +39,7 @@ Steam 下载器只在导入时启动。请使用本版配套的下载器，旧�
 
 1. 在 `build/idea-macos-<架构>/` 增量编译 Release 目标，复用未变化的编译产物和 Steam 辅助程序。
 2. 在临时目录中用 CMake 和 `macdeployqt` 重新打包，检查应用图标、辅助程序、Qt 框架和 Cocoa 插件，完成本地临时签名及验签。此签名未公证。
-3. 检查通过后更新 `build/release/CodexAntigravityBootAnimation.app`，启动包内主程序。可在 IDEA 运行台查看输出并用停止按钮结束进程。
+3. 检查通过后更新 `build/release/AuraStage.app`，启动包内主程序。可在 IDEA 运行台查看输出并用停止按钮结束进程。
 
 编译、部署或验签失败时保留上一次的成品。此流程不会覆盖“应用程序”里的旧版。两个版本共用单实例锁和配置，修改设置会写入同一份文件。
 
@@ -61,7 +61,7 @@ cmake --build build/desktop-mac --parallel
 cmake --install build/desktop-mac --prefix "$PWD/build/desktop-mac/stage"
 ```
 
-应用位于 `build/desktop-mac/stage/CodexAntigravityBootAnimation.app`，本地临时签名，未公证。
+应用位于 `build/desktop-mac/stage/AuraStage.app`，本地临时签名，未公证。
 
 ### Windows
 
@@ -73,7 +73,7 @@ cmake --build build/desktop-win --parallel
 cmake --install build/desktop-win --prefix "$PWD/build/desktop-win/stage"
 ```
 
-从 `build/desktop-win/stage/bin/CodexAntigravityBootAnimation.exe` 启动，移动时保留完整 stage 目录。视频播放需要系统媒体组件及相应解码器。Qt 运行库和所需平台插件通过 [Qt 的部署脚本](https://doc.qt.io/qt-6.11/qt-generate-deploy-app-script.html) 收集。
+从 `build/desktop-win/stage/bin/AuraStage.exe` 启动，移动时保留完整 stage 目录。视频播放需要系统媒体组件及相应解码器。Qt 运行库和所需平台插件通过 [Qt 的部署脚本](https://doc.qt.io/qt-6.11/qt-generate-deploy-app-script.html) 收集。
 
 ## 性能对比与验收
 

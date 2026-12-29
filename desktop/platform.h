@@ -23,6 +23,8 @@ struct Window {
     QRect bounds;
     bool focused = false;
     bool covered = false;
+    bool occluded = false;
+    bool misplaced = false;
     bool dragging = false;
 };
 using Snapshot = std::array<Window, 2>;

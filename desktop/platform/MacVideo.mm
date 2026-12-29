@@ -12,24 +12,57 @@
 namespace {
 // AVPlayerLooper requires a positive duration. Reject audio-only and unreadable
 // files on the same path for both thumbnail generation and playback.
-void inspectVideo(AVURLAsset *asset, void (^completion)(double))
+void inspectVideo(AVURLAsset *asset, void (^completion)(double, AVAssetTrack *))
 {
     [asset loadValuesAsynchronouslyForKeys:@[@"duration", @"playable"] completionHandler:^{
         if ([asset statusOfValueForKey:@"duration" error:nullptr] != AVKeyValueStatusLoaded
             || [asset statusOfValueForKey:@"playable" error:nullptr] != AVKeyValueStatusLoaded
             || !asset.playable) {
-            completion(0);
+            completion(0, nil);
             return;
         }
         const double duration = CMTimeGetSeconds(asset.duration);
         if (!std::isfinite(duration) || duration <= 0) {
-            completion(0);
+            completion(0, nil);
             return;
         }
         [asset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *) {
-            completion(tracks.count ? duration : 0);
+            AVAssetTrack *track = tracks.firstObject;
+            completion(track ? duration : 0, track);
         }];
     }];
+}
+
+// Build a zero-copy video-only composition so CoreMedia never spawns audio decoders,
+// AudioDSP, or CoreAudio IO threads for permanently silent loop/preview surfaces.
+AVPlayerItem *makeVideoOnlyItem(AVURLAsset *asset, AVAssetTrack *videoTrack, double &durationOut)
+{
+    if (videoTrack) {
+        AVMutableComposition *composition = [AVMutableComposition composition];
+        AVMutableCompositionTrack *target = [composition addMutableTrackWithMediaType:AVMediaTypeVideo
+                                                                     preferredTrackID:kCMPersistentTrackID_Invalid];
+        if (target) {
+            CMTimeRange range = videoTrack.timeRange;
+            if (!CMTIMERANGE_IS_VALID(range) || !CMTIME_IS_NUMERIC(range.start)
+                || !CMTIME_IS_NUMERIC(range.duration) || CMTimeGetSeconds(range.duration) <= 0)
+                range = CMTimeRangeMake(kCMTimeZero, asset.duration);
+            NSError *error = nil;
+            if ([target insertTimeRange:range ofTrack:videoTrack atTime:kCMTimeZero error:&error] && !error) {
+                target.preferredTransform = videoTrack.preferredTransform;
+                const double compDuration = CMTimeGetSeconds(composition.duration);
+                if (std::isfinite(compDuration) && compDuration > 0) {
+                    durationOut = compDuration;
+                    return [AVPlayerItem playerItemWithAsset:composition];
+                }
+            }
+        }
+    }
+    AVPlayerItem *fallback = [AVPlayerItem playerItemWithAsset:asset];
+    for (AVPlayerItemTrack *itemTrack in fallback.tracks) {
+        if ([itemTrack.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
+            itemTrack.enabled = NO;
+    }
+    return fallback;
 }
 }
 
@@ -48,7 +81,7 @@ void inspectVideo(AVURLAsset *asset, void (^completion)(double))
     bool finished;
     bool closed;
 }
-- (void)load:(NSURL *)url loop:(BOOL)loop;
+- (void)load:(NSURL *)url loop:(BOOL)loop silent:(BOOL)silent;
 - (void)updateStatus;
 - (void)fail;
 - (void)itemFinished:(NSNotification *)notification;
@@ -64,6 +97,7 @@ void inspectVideo(AVURLAsset *asset, void (^completion)(double))
     if (!self) return nil;
     player = [AVQueuePlayer new];
     player.volume = 0;
+    player.muted = YES;
     video = [AVPlayerLayer playerLayerWithPlayer:player];
     video.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     [player addObserver:self forKeyPath:@"status" options:0 context:nullptr];
@@ -74,11 +108,12 @@ void inspectVideo(AVURLAsset *asset, void (^completion)(double))
     return self;
 }
 
-- (void)load:(NSURL *)url loop:(BOOL)loop
+- (void)load:(NSURL *)url loop:(BOOL)loop silent:(BOOL)silent
 {
     asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    if (silent) player.muted = YES;
     __weak BootMediaSession *weakSelf = self;
-    inspectVideo(asset, ^(double seconds) {
+    inspectVideo(asset, ^(double seconds, AVAssetTrack *videoTrack) {
         dispatch_async(dispatch_get_main_queue(), ^{
             BootMediaSession *session = weakSelf;
             if (!session || session->closed || session->finished) return;
@@ -87,7 +122,9 @@ void inspectVideo(AVURLAsset *asset, void (^completion)(double))
                 return;
             }
             session->duration = seconds;
-            AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:session->asset];
+            AVPlayerItem *item = silent
+                ? makeVideoOnlyItem(session->asset, videoTrack, session->duration)
+                : [AVPlayerItem playerItemWithAsset:session->asset];
             if (loop) {
                 session->looper = [AVPlayerLooper playerLooperWithPlayer:session->player templateItem:item];
                 [session->looper addObserver:session forKeyPath:@"status" options:0 context:nullptr];
@@ -211,9 +248,10 @@ NSPanel *overlayPanel()
     panel.backgroundColor = NSColor.clearColor;
     panel.hasShadow = NO;
     panel.ignoresMouseEvents = YES;
-    panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace
-        | NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorFullScreenAuxiliary
-        | NSWindowCollectionBehaviorIgnoresCycle;
+    // Do not set MoveToActiveSpace: switching Spaces to another app (e.g. IDEA) would otherwise
+    // drag the overlay into that Space before visibility updates hide it.
+    panel.collectionBehavior = NSWindowCollectionBehaviorTransient
+        | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
     return panel;
 }
 
@@ -228,12 +266,15 @@ class MacSurface final : public Surface {
     Window target;
     bool visible = false;
     bool interactive = false;
+    bool suppressed = false;
+    int misplacedRetries = 0;
     QString caption;
     double captionWidth = 0.6;
 
     void createControls()
     {
         controls = overlayPanel();
+        if (overlay.identifier) controls.identifier = overlay.identifier;
         [controls setFrame:overlay.frame display:NO];
         controls.level = overlay.level;
         skip = [NSButton buttonWithTitle:@"跳过 ›" target:session action:@selector(skip:)];
@@ -306,10 +347,11 @@ class MacSurface final : public Surface {
             view.hidden = !visible || !session->ready;
             return;
         }
-        if (!visible || !target.id || !session->ready || (overlay.visible && !overlay.onActiveSpace)) {
+        const bool allowed = visible && !suppressed && target.id && !target.occluded && session->ready;
+        if (!allowed || (overlay.visible && !overlay.onActiveSpace)) {
             if (overlay.visible) [overlay orderOut:nil];
             updateControls();
-            if (!visible || !target.id || !session->ready) return;
+            if (!allowed) return;
         }
         if (overlay.visible && !reorder) return;
         if (target.covered) [overlay orderWindow:NSWindowAbove relativeTo:static_cast<NSInteger>(target.id)];
@@ -341,7 +383,8 @@ public:
         [view.layer addSublayer:session->video];
         view.hidden = host != nullptr;
         [container addSubview:view];
-        [session load:[NSURL fileURLWithPath:file.toNSString()] loop:loop];
+        const BOOL silent = loop || host != nullptr;
+        [session load:[NSURL fileURLWithPath:file.toNSString()] loop:loop silent:silent];
     }
 
     ~MacSurface() override
@@ -356,8 +399,28 @@ public:
     void place(const Window &window) override
     {
         if (!overlay) return;
-        const bool reorder = target.id != window.id || target.covered != window.covered
-            || target.focused != window.focused;
+        const bool targetChanged = target.id != window.id || target.bounds != window.bounds;
+        if (!window.covered || window.focused || targetChanged) {
+            suppressed = false;
+            misplacedRetries = 0;
+        }
+        bool forceReorder = target.id != window.id || target.covered != window.covered
+            || target.focused != window.focused || target.occluded != window.occluded;
+        if (window.misplaced && window.covered && !window.occluded) {
+            if (misplacedRetries < 1) {
+                ++misplacedRetries;
+                forceReorder = true;
+            } else {
+                // WindowServer refused cross-process ordering behind the covering app; hide safely.
+                suppressed = true;
+            }
+        }
+        if (window.id && target.id != window.id) {
+            NSString *ident = [NSString stringWithFormat:@"boot-overlay-%llu",
+                               static_cast<unsigned long long>(window.id)];
+            overlay.identifier = ident;
+            if (controls) controls.identifier = ident;
+        }
         if (window.id && target.bounds != window.bounds) {
             const auto &b = window.bounds;
             NSRect frame = NSMakeRect(b.x(), b.y(), b.width(), b.height());
@@ -368,10 +431,20 @@ public:
         target = window;
         NSWindowLevel level = window.covered ? NSNormalWindowLevel : NSFloatingWindowLevel;
         if (overlay.level != level) {
+            // Demoting from Floating to Normal places the panel at the top of Normal level (over IDEA).
+            // Order out first so re-insertion relative to target.id never flashes or sticks above blockers.
+            if (overlay.visible && overlay.level > level) {
+                [overlay orderOut:nil];
+                updateControls();
+            }
             overlay.level = level;
             controls.level = level;
+            forceReorder = true;
+        } else if (forceReorder && window.covered && overlay.visible) {
+            [overlay orderOut:nil];
+            updateControls();
         }
-        present(reorder);
+        present(forceReorder);
     }
 
     void show(bool requested) override
@@ -389,7 +462,10 @@ public:
 
     void setVolume(double volume) override
     {
-        if (overlay) session->player.volume = static_cast<float>(std::clamp(volume, 0.0, 1.0));
+        if (!overlay) return;
+        const float clamped = static_cast<float>(std::clamp(volume, 0.0, 1.0));
+        session->player.volume = clamped;
+        session->player.muted = clamped <= 0.0f;
     }
 
     void setPlaying(bool playing) override { [session setPlaying:playing]; }
@@ -451,7 +527,7 @@ QImage poster(const QString &file, QSize maximumSize)
         generator.maximumSize = CGSizeMake(maximumSize.width(), maximumSize.height());
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block QImage result;
-        inspectVideo(asset, ^(double duration) {
+        inspectVideo(asset, ^(double duration, AVAssetTrack *) {
             if (duration <= 0) {
                 dispatch_semaphore_signal(done);
                 return;
