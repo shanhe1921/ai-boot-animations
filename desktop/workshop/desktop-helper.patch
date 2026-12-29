@@ -1,0 +1,282 @@
+--- a/DepotDownloader/Program.cs
++++ b/DepotDownloader/Program.cs
+@@ -19,6 +19,9 @@
+     {
+         private static bool[] consumedArgs;
+ 
++        // The GUI owns both pipes. Keep SteamKit diagnostics and file names out of the protocol.
++        internal static TextWriter Channel { get; private set; }
++
+         static async Task<int> Main(string[] args)
+         {
+             if (args.Length == 0)
+@@ -34,11 +37,19 @@
+                 return 0;
+             }
+ 
++            if (!Console.IsInputRedirected || !Console.IsOutputRedirected)
++                return 1;
++
++            Console.InputEncoding = new System.Text.UTF8Encoding(false);
++            Channel = TextWriter.Synchronized(new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
++            Console.SetOut(TextWriter.Null);
++            Console.SetError(TextWriter.Null);
+             Ansi.Init();
+ 
+             DebugLog.Enabled = false;
+ 
+-            AccountSettingsStore.LoadFromFile("account.config");
++            var account = Console.ReadLine();
++            AccountSettingsStore.Load(Console.ReadLine());
+ 
+             #region Common Options
+ 
+@@ -64,8 +75,8 @@
+                 var httpEventListener = new HttpDiagnosticEventListener();
+             }
+ 
+-            var username = GetParameter<string>(args, "-username") ?? GetParameter<string>(args, "-user");
+-            var password = GetParameter<string>(args, "-password") ?? GetParameter<string>(args, "-pass");
++            var username = string.IsNullOrEmpty(account) ? null : account;
++            string password = null;
+             ContentDownloader.Config.RememberPassword = HasParameter(args, "-remember-password");
+             ContentDownloader.Config.UseQrCode = HasParameter(args, "-qr");
+             ContentDownloader.Config.SkipAppConfirmation = HasParameter(args, "-no-mobile");
+@@ -357,7 +368,7 @@
+ 
+                     do
+                     {
+-                        Console.WriteLine("WORKSHOP_PASSWORD");
++                        Program.Channel.WriteLine("WORKSHOP_PASSWORD");
+                         if (Console.IsInputRedirected)
+                         {
+                             password = Console.ReadLine();
+--- a/DepotDownloader/ConsoleAuthenticator.cs
++++ b/DepotDownloader/ConsoleAuthenticator.cs
+@@ -18,13 +18,13 @@
+ 
+         public async Task<bool> AcceptDeviceConfirmationAsync()
+         {
+-            Console.WriteLine("WORKSHOP_APPROVAL");
++            Program.Channel.WriteLine("WORKSHOP_APPROVAL");
+             return await Console.In.ReadLineAsync() != "code";
+         }
+ 
+         private static async Task<string> ReadCodeAsync(string source, bool previousCodeWasIncorrect)
+         {
+-            Console.WriteLine($"WORKSHOP_CODE {source}{(previousCodeWasIncorrect ? " retry" : "")}");
++            Program.Channel.WriteLine($"WORKSHOP_CODE {source}{(previousCodeWasIncorrect ? " retry" : "")}");
+             return await Console.In.ReadLineAsync() ?? throw new EndOfStreamException();
+         }
+     }
+--- a/DepotDownloader/Steam3Session.cs
++++ b/DepotDownloader/Steam3Session.cs
+@@ -8,6 +8,7 @@
+ using System.Linq;
+ using System.Threading;
+ using System.Threading.Tasks;
++using QRCoder;
+ using SteamKit2;
+ using SteamKit2.Authentication;
+ using SteamKit2.CDN;
+@@ -457,7 +458,7 @@
+                         }
+                         catch (Exception ex)
+                         {
+-                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
++                            Program.Channel.WriteLine("WORKSHOP_AUTH_FAILED");
+                             Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
+                             Abort(false);
+                             return;
+@@ -495,7 +496,7 @@
+                         }
+                         catch (Exception ex)
+                         {
+-                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
++                            Program.Channel.WriteLine("WORKSHOP_AUTH_FAILED");
+                             Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
+                             Abort(false);
+                             return;
+@@ -536,7 +537,7 @@
+                     }
+                     catch (Exception ex)
+                     {
+-                        Console.WriteLine("WORKSHOP_AUTH_FAILED");
++                        Program.Channel.WriteLine("WORKSHOP_AUTH_FAILED");
+                         Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
+                         Abort(false);
+                         return;
+@@ -614,7 +615,7 @@
+                 {
+                     do
+                     {
+-                        Console.WriteLine("WORKSHOP_CODE app");
++                        Program.Channel.WriteLine("WORKSHOP_CODE app");
+                         logonDetails.TwoFactorCode = Console.ReadLine();
+                     } while (string.Empty == logonDetails.TwoFactorCode);
+                 }
+@@ -624,7 +625,7 @@
+                     AccountSettingsStore.Save();
+ 
+                     // TODO: Handle gracefully by falling back to password prompt?
+-                    Console.WriteLine("WORKSHOP_SESSION_EXPIRED");
++                    Program.Channel.WriteLine("WORKSHOP_SESSION_EXPIRED");
+                     Abort(false);
+                     return;
+                 }
+@@ -632,7 +633,7 @@
+                 {
+                     do
+                     {
+-                        Console.WriteLine("WORKSHOP_CODE email");
++                        Program.Channel.WriteLine("WORKSHOP_CODE email");
+                         logonDetails.AuthCode = Console.ReadLine();
+                     } while (string.Empty == logonDetails.AuthCode);
+                 }
+@@ -662,7 +663,7 @@
+ 
+             if (loggedOn.Result != EResult.OK)
+             {
+-                Console.WriteLine("WORKSHOP_AUTH_FAILED");
++                Program.Channel.WriteLine("WORKSHOP_AUTH_FAILED");
+                 Console.WriteLine("Unable to login to Steam3: {0}", loggedOn.Result);
+                 Abort();
+ 
+@@ -673,7 +674,7 @@
+ 
+             this.seq++;
+             IsLoggedOn = true;
+-            if (logonDetails.Username != null) Console.WriteLine("WORKSHOP_SIGNED_IN " + logonDetails.Username);
++            if (logonDetails.Username != null) Program.Channel.WriteLine("WORKSHOP_SIGNED_IN " + logonDetails.Username);
+ 
+             if (ContentDownloader.Config.CellID == 0)
+             {
+@@ -706,7 +707,15 @@
+ 
+         private static void DisplayQrCode(string challengeUrl)
+         {
+-            Console.WriteLine("WORKSHOP_QR " + challengeUrl);
++            if (!Uri.TryCreate(challengeUrl, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
++                !uri.IsDefaultPort || uri.UserInfo.Length != 0 ||
++                (uri.Host != "s.team" && uri.Host != "steamcommunity.com"))
++                throw new InvalidOperationException();
++
++            using var generator = new QRCodeGenerator();
++            using var data = generator.CreateQrCode(challengeUrl, QRCodeGenerator.ECCLevel.L);
++            using var png = new PngByteQRCode(data);
++            Program.Channel.WriteLine("WORKSHOP_QR " + Convert.ToBase64String(png.GetGraphic(4)));
+         }
+     }
+ }
+--- a/DepotDownloader/ContentDownloader.cs
++++ b/DepotDownloader/ContentDownloader.cs
+@@ -89,7 +89,17 @@
+                 return false;
+ 
+             filename = filename.Replace('\\', '/');
+-            if (filename.Split('/').Any(part => part.Length == 0 || part is "." or ".."))
++            if (filename.Contains(':') || Path.IsPathRooted(filename) ||
++                filename.Split('/').Any(part => part.Length == 0 || part.EndsWith('.') || part.EndsWith(' ') ||
++                    part.Equals(CONFIG_DIR, StringComparison.OrdinalIgnoreCase) ||
++                    (OperatingSystem.IsWindows() && System.Text.RegularExpressions.Regex.IsMatch(part,
++                        @"^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)",
++                        System.Text.RegularExpressions.RegexOptions.IgnoreCase)) ||
++                    part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
++                return false;
++
++            if (!filename.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) &&
++                !Path.GetFileName(filename).Equals("project.json", StringComparison.OrdinalIgnoreCase))
+                 return false;
+ 
+             if (!Config.UsingFileList)
+@@ -442,7 +452,7 @@
+                 }
+                 else
+                 {
+-                    Console.WriteLine("WORKSHOP_NO_LICENSE");
++                    Program.Channel.WriteLine("WORKSHOP_NO_LICENSE");
+                     var contentName = GetAppName(appId);
+                     throw new ContentDownloaderException(string.Format("App {0} ({1}) is not available from this account.", appId, contentName));
+                 }
+--- a/DepotDownloader/AccountSettingsStore.cs
++++ b/DepotDownloader/AccountSettingsStore.cs
+@@ -26,8 +26,6 @@
+         [ProtoMember(5, IsRequired = false)]
+         public Dictionary<string, string> GuardData { get; private set; }
+ 
+-        string FileName;
+-
+         AccountSettingsStore()
+         {
+             ContentServerPenalty = new ConcurrentDictionary<string, int>();
+@@ -42,48 +40,31 @@
+ 
+         public static AccountSettingsStore Instance;
+ 
+-        public static void LoadFromFile(string filename)
++        // Preserve the original deflated protobuf, but never write account.config to disk.
++        public static void Load(string configuration)
+         {
+-            if (Loaded)
+-                throw new Exception("Config already loaded");
+-
+-            if (File.Exists(filename))
+-            {
+-                try
+-                {
+-                    using var fs = File.Open(filename, FileMode.Open, FileAccess.Read);
+-                    using var ds = new DeflateStream(fs, CompressionMode.Decompress);
+-                    Instance = Serializer.Deserialize<AccountSettingsStore>(ds);
+-                }
+-                catch (IOException ex)
+-                {
+-                    Console.WriteLine("Failed to load account settings: {0}", ex.Message);
+-                    Instance = new AccountSettingsStore();
+-                }
+-            }
+-            else
++            if (string.IsNullOrEmpty(configuration))
+             {
+                 Instance = new AccountSettingsStore();
++                return;
+             }
+ 
+-            Instance.FileName = filename;
++            using var stream = new MemoryStream(Convert.FromBase64String(configuration));
++            using var ds = new DeflateStream(stream, CompressionMode.Decompress);
++            Instance = Serializer.Deserialize<AccountSettingsStore>(ds);
+         }
+ 
+         public static void Save()
+         {
+-            if (!Loaded)
+-                throw new Exception("Saved config before loading");
++            if (!Loaded || Instance.LoginTokens.Count == 0)
++                return;
+ 
+-            try
++            using var stream = new MemoryStream();
++            using (var ds = new DeflateStream(stream, CompressionMode.Compress, leaveOpen: true))
+             {
+-                using var fs = File.Open(Instance.FileName, FileMode.Create, FileAccess.Write);
+-                using var ds = new DeflateStream(fs, CompressionMode.Compress);
+                 Serializer.Serialize(ds, Instance);
+             }
+-            catch (IOException ex)
+-            {
+-                Console.WriteLine("Failed to save account settings: {0}", ex.Message);
+-            }
++            Program.Channel.WriteLine("WORKSHOP_SESSION " + Convert.ToBase64String(stream.ToArray()));
+         }
+     }
+ }
+--- a/DepotDownloader/DepotDownloader.csproj
++++ b/DepotDownloader/DepotDownloader.csproj
+@@ -26,6 +26,7 @@
+       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+     </PackageReference>
+     <PackageReference Include="protobuf-net" Version="3.2.52" />
++    <PackageReference Include="QRCoder" Version="1.6.0" />
+     <PackageReference Include="SteamKit2" Version="3.2.0" />
+   </ItemGroup>
+ </Project>

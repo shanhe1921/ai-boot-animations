@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <QImage>
+#include <QObject>
+#include <QRect>
+#include <QString>
+#include <array>
+#include <functional>
+#include <memory>
+
+class QWidget;
+
+namespace boot {
+enum class App { Codex, Antigravity };
+constexpr int index(App app) { return static_cast<int>(app); }
+constexpr std::array apps{App::Codex, App::Antigravity};
+
+// Native desktop coordinates. A running app with no visible window has id == 0.
+struct Window {
+    qint64 pid = 0;
+    quintptr id = 0;
+    QRect bounds;
+    bool focused = false;
+    bool covered = false;
+    bool dragging = false;
+};
+using Snapshot = std::array<Window, 2>;
+enum class Change { Applications, Visibility, Geometry, Sleep, Wake, Reopen };
+using Notify = std::function<void(Change)>;
+
+class Monitor {
+public:
+    virtual ~Monitor() = default;
+    // Called on the GUI thread. Report running pids even when windows are hidden.
+    virtual Snapshot snapshot() = 0;
+};
+std::unique_ptr<Monitor> monitor(Notify notify);
+
+struct Callbacks {
+    // Delivered asynchronously on the GUI thread, never after destruction.
+    std::function<void()> ready, ended, failed, skip;
+};
+
+class Surface {
+public:
+    virtual ~Surface() = default;
+    virtual void place(const Window &window) = 0;
+    virtual void show(bool visible) = 0;
+    virtual void setOpacity(double opacity) = 0;
+    virtual void setVolume(double volume) = 0;
+    virtual void setPlaying(bool playing) = 0;
+    virtual void setInteractive(bool intro) = 0; // skip button & block clicks during intro
+    virtual void subtitle(const QString &text, double alpha, double widthRatio) = 0;
+    virtual double seconds() const = 0;
+    virtual double duration() const = 0;
+};
+// One native video layer per surface. Load asynchronously, loop via system APIs.
+// If host != nullptr, embed a muted preview in the QWidget instead of an overlay.
+std::unique_ptr<Surface> openVideo(const QString &file, bool loop, Callbacks callbacks,
+                                   QWidget *host = nullptr);
+// Called off the GUI thread for local MP4 validation and gallery thumbnails.
+QImage poster(const QString &file, QSize maximumSize);
+
+} // namespace boot

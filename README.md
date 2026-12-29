@@ -1,5 +1,7 @@
 # AI Boot Animations · AI 应用开机动画
 
+**Codex 与 Antigravity 二合一桌面版**位于 [desktop/](desktop/README.md)。Windows 和 macOS 共用设置、壁纸库与播放调度，支持自定义 MP4 和 Steam 创意工坊导入。下方单应用安装命令仍指向各自的独立版本。
+
 给 Mac 和 Windows 上的 AI 桌面应用加开机动画：打开应用时先放一段开屏，再透出真正的界面，留下一层半透明的动态背景。每个动画都是独立的小程序，**不修改应用本体**，随时一键卸载。
 
 | 应用 | 动画 | 安装 |
