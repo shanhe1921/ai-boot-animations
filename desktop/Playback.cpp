@@ -71,11 +71,11 @@ void Playback::start(const Window &window, const Profile &profile, bool intro) {
     intro_->setOpacity(1);
     intro_->setInteractive(true);
     intro_->setVolume(profile_.volume);
-    intro_->setPlaying(true);
+    intro_->setPlaying(window_.id && !window_.occluded);
 }
 
 void Playback::updateIntro() {
-    if (!intro_ || !introReady_ || stopping_ || inLoop_ || sleeping_ || !window_.id) return;
+    if (!intro_ || !introReady_ || stopping_ || inLoop_ || sleeping_ || !window_.id || window_.occluded) return;
     const double t = intro_->seconds();
     const double duration = intro_->duration();
     double next = duration;
@@ -193,10 +193,10 @@ void Playback::cancelHandoff() {
 }
 
 void Playback::follow(const Window &window, bool sleeping) {
-    const bool wasVisible = window_.id && !sleeping_;
+    const bool wasVisible = window_.id && !window_.occluded && !sleeping_;
     window_ = window;
     sleeping_ = sleeping;
-    const bool visible = window_.id && !sleeping_;
+    const bool visible = window_.id && !window_.occluded && !sleeping_;
     if (!inLoop_ && !stopping_ && wasVisible != visible) {
         if (visible) {
             if (fade_.state() == QAbstractAnimation::Paused) fade_.resume();

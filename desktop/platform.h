@@ -4,6 +4,9 @@
 #include <QImage>
 #include <QObject>
 #include <QRect>
+#ifdef Q_OS_MACOS
+#include <QRegion>
+#endif
 #include <QString>
 #include <array>
 #include <functional>
@@ -22,10 +25,13 @@ struct Window {
     quintptr id = 0;
     QRect bounds;
     bool focused = false;
-    bool covered = false;
     bool occluded = false;
-    bool misplaced = false;
     bool dragging = false;
+#ifdef Q_OS_MACOS
+    // Only partially covered windows need a mask, in local AppKit coordinates.
+    QRegion clip;
+    bool misplaced = false;
+#endif
 };
 using Snapshot = std::array<Window, 2>;
 enum class Change { Applications, Visibility, Geometry, Sleep, Wake, Reopen };
@@ -38,6 +44,9 @@ public:
     virtual Snapshot snapshot() = 0;
 };
 std::unique_ptr<Monitor> monitor(Notify notify);
+#ifdef Q_OS_MACOS
+bool canPresentOverlay(const Window &target);
+#endif
 
 struct Callbacks {
     // Delivered asynchronously on the GUI thread, never after destruction.

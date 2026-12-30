@@ -244,6 +244,8 @@ NSPanel *overlayPanel()
         backing:NSBackingStoreBuffered defer:NO];
     panel.releasedWhenClosed = NO;
     panel.hidesOnDeactivate = NO;
+    panel.level = NSNormalWindowLevel;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
     panel.hasShadow = NO;
@@ -253,6 +255,26 @@ NSPanel *overlayPanel()
     panel.collectionBehavior = NSWindowCollectionBehaviorTransient
         | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
     return panel;
+}
+
+// Keep the video and its separate controls inside the exposed part of the
+// target even if WindowServer has not yet applied the requested stacking order.
+void applyClip(NSView *content, const QRegion &clip)
+{
+    if (!content) return;
+    CAShapeLayer *mask = nil;
+    if (!clip.isEmpty()) {
+        CGMutablePathRef path = CGPathCreateMutable();
+        for (const QRect &rect : clip) CGPathAddRect(path, nullptr, rect.toCGRect());
+        mask = [CAShapeLayer layer];
+        mask.frame = content.bounds;
+        mask.path = path;
+        CGPathRelease(path);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    content.layer.mask = mask;
+    [CATransaction commit];
 }
 
 class MacSurface final : public Surface {
@@ -265,9 +287,8 @@ class MacSurface final : public Surface {
     NSView *view = nil;
     Window target;
     bool visible = false;
+    bool playRequested = false;
     bool interactive = false;
-    bool suppressed = false;
-    int misplacedRetries = 0;
     QString caption;
     double captionWidth = 0.6;
 
@@ -276,7 +297,8 @@ class MacSurface final : public Surface {
         controls = overlayPanel();
         if (overlay.identifier) controls.identifier = overlay.identifier;
         [controls setFrame:overlay.frame display:NO];
-        controls.level = overlay.level;
+        controls.contentView.wantsLayer = YES;
+        applyClip(controls.contentView, target.clip);
         skip = [NSButton buttonWithTitle:@"跳过 ›" target:session action:@selector(skip:)];
         skip.bordered = NO;
         skip.wantsLayer = YES;
@@ -347,16 +369,17 @@ class MacSurface final : public Surface {
             view.hidden = !visible || !session->ready;
             return;
         }
-        const bool allowed = visible && !suppressed && target.id && !target.occluded && session->ready;
-        if (!allowed || (overlay.visible && !overlay.onActiveSpace)) {
-            if (overlay.visible) [overlay orderOut:nil];
-            updateControls();
-            if (!allowed) return;
+        const bool allowed = visible && target.id && !target.occluded && session->ready
+            && (!overlay.visible || overlay.onActiveSpace);
+        if (allowed && overlay.visible && !reorder) return;
+        // The target can move, disappear or become covered while the video loads.
+        if (allowed && canPresentOverlay(target)) {
+            [overlay orderWindow:NSWindowAbove relativeTo:static_cast<NSInteger>(target.id)];
+        } else if (overlay.visible) {
+            [overlay orderOut:nil];
         }
-        if (overlay.visible && !reorder) return;
-        if (target.covered) [overlay orderWindow:NSWindowAbove relativeTo:static_cast<NSInteger>(target.id)];
-        else [overlay orderFront:nil];
         updateControls();
+        [session setPlaying:playRequested && overlay.visible];
     }
 
 public:
@@ -399,23 +422,12 @@ public:
     void place(const Window &window) override
     {
         if (!overlay) return;
-        const bool targetChanged = target.id != window.id || target.bounds != window.bounds;
-        if (!window.covered || window.focused || targetChanged) {
-            suppressed = false;
-            misplacedRetries = 0;
-        }
-        bool forceReorder = target.id != window.id || target.covered != window.covered
-            || target.focused != window.focused || target.occluded != window.occluded;
-        if (window.misplaced && window.covered && !window.occluded) {
-            if (misplacedRetries < 1) {
-                ++misplacedRetries;
-                forceReorder = true;
-            } else {
-                // WindowServer refused cross-process ordering behind the covering app; hide safely.
-                suppressed = true;
-            }
-        }
+        const bool reorder = window.misplaced || (window.focused && !target.focused);
         if (window.id && target.id != window.id) {
+            if (overlay.visible) {
+                [overlay orderOut:nil];
+                updateControls();
+            }
             NSString *ident = [NSString stringWithFormat:@"boot-overlay-%llu",
                                static_cast<unsigned long long>(window.id)];
             overlay.identifier = ident;
@@ -428,28 +440,18 @@ public:
             [controls setFrame:frame display:YES];
             layoutCaption();
         }
-        target = window;
-        NSWindowLevel level = window.covered ? NSNormalWindowLevel : NSFloatingWindowLevel;
-        if (overlay.level != level) {
-            // Demoting from Floating to Normal places the panel at the top of Normal level (over IDEA).
-            // Order out first so re-insertion relative to target.id never flashes or sticks above blockers.
-            if (overlay.visible && overlay.level > level) {
-                [overlay orderOut:nil];
-                updateControls();
-            }
-            overlay.level = level;
-            controls.level = level;
-            forceReorder = true;
-        } else if (forceReorder && window.covered && overlay.visible) {
-            [overlay orderOut:nil];
-            updateControls();
+        if (target.clip != window.clip || (!window.clip.isEmpty() && target.bounds.size() != window.bounds.size())) {
+            applyClip(view, window.clip);
+            applyClip(controls.contentView, window.clip);
         }
-        present(forceReorder);
+        target = window;
+        present(reorder);
     }
 
     void show(bool requested) override
     {
-        if (visible == requested && (!requested || (overlay ? overlay.visible : !view.hidden))) return;
+        // place() already reconciled a visible overlay with this snapshot.
+        if (visible == requested && (overlay || !requested || !view.hidden)) return;
         visible = requested;
         present();
     }
@@ -468,7 +470,12 @@ public:
         session->player.muted = clamped <= 0.0f;
     }
 
-    void setPlaying(bool playing) override { [session setPlaying:playing]; }
+    void setPlaying(bool playing) override
+    {
+        // Do not start the intro's audio before the panel passes its visibility check.
+        playRequested = playing;
+        [session setPlaying:playing && (!overlay || overlay.visible)];
+    }
 
     void setInteractive(bool intro) override
     {
