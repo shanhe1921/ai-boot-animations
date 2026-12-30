@@ -31,15 +31,17 @@ Steam 下载器只在导入时启动。请使用本版配套的下载器，旧�
 
 用 IDEA 打开仓库根目录，先从菜单栏退出已安装的旧版。选择工具栏的 `AuraStage`，点击绿色 ▶。如果项目在添加配置前已经打开，可重新打开项目以加载运行配置。需要启用 IDEA 自带的 [Shell Script 插件](https://www.jetbrains.com/help/idea/run-debug-configuration-shell-script.html)。
 
-运行配置调用 [idea-macos.sh](idea-macos.sh)，需要本机的 Xcode、CMake 3.24+ 和 Git。脚本会查找 Qt 6.11 和 .NET 10 SDK，缺少时自动下载并校验 [Qt Base 6.11.3](https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.clang_64/) 和 [微软 .NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)。SDK 缓存在 `build/idea-sdks/`，已校验的压缩包保留在其 `archives/` 子目录，解压失败后重试可复用。Steam 辅助程序首次构建还需访问 GitHub 和 NuGet。
+运行配置调用 [idea-macos.sh](tool/idea-macos.sh)，需要本机的 Xcode、CMake 3.24+ 和 Git。脚本会查找 Qt 6.11 和 .NET 10 SDK，缺少时自动下载并校验 [Qt Base 6.11.3](https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.clang_64/) 和 [微软 .NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)。SDK 缓存在 `build/.aurastage.noindex/sdks/`，已校验的压缩包保留在其 `archives/` 子目录，解压失败后重试可复用。Steam 辅助程序首次构建还需访问 GitHub 和 NuGet。
 
-如需指定本机 SDK，可在运行配置中设置 `QT_ROOT` 和 `DOTNET_ROOT`。`QT_ROOT` 应指向同时包含 `lib/cmake/Qt6/Qt6Config.cmake` 和 `bin/macdeployqt` 的目录。独立压缩包解压后直接使用 `build/idea-sdks/qt-6.11.3/`，Qt 安装器安装的套件通常位于 `~/Qt/6.11.x/macos/`。
+如需指定本机 SDK，可在运行配置中设置 `QT_ROOT` 和 `DOTNET_ROOT`。`QT_ROOT` 应指向同时包含 `lib/cmake/Qt6/Qt6Config.cmake` 和 `bin/macdeployqt` 的目录。独立压缩包解压后直接使用 `build/.aurastage.noindex/sdks/qt-6.11.3/`，Qt 安装器安装的套件通常位于 `~/Qt/6.11.x/macos/`。
+
+Spotlight 排除构建目录后，Finder 仍可能向 LaunchServices 注册以 `.app` 结尾的条目。打包脚本将 SDK 和中间产物放在隐藏目录中，保留 Qt 的 `Info.plist.app` 模板和 .NET 的 `Microsoft.NETCore.App`、`Microsoft.AspNetCore.App` 目录原名，并为它们设置隐藏标记。脚本退出时如有可用的 `lsregister`，会按确切路径注销项目 SDK 中这些条目和本次打包的临时应用。外部 SDK、已安装的应用和其他应用的注册记录不受影响。
 
 每次点击 ▶ 时，脚本依次执行以下步骤。
 
-1. 在 `build/idea-macos-<架构>/` 增量编译 Release 目标，复用未变化的编译产物和 Steam 辅助程序。
+1. 在 `build/.aurastage.noindex/cmake-<架构>/` 增量编译 Release 目标，复用未变化的目标文件和 Steam 辅助程序。
 2. 在临时目录中用 CMake 和 `macdeployqt` 重新打包，检查应用图标、辅助程序、Qt 框架和 Cocoa 插件，完成本地临时签名及验签。此签名未公证。
-3. 检查通过后更新 `build/release/AuraStage.app`，启动包内主程序。可在 IDEA 运行台查看输出并用停止按钮结束进程。
+3. 检查通过后更新 `build/.aurastage.noindex/ready/AuraStage.app`，启动包内主程序。可在 IDEA 运行台查看输出并用停止按钮结束进程。
 
 编译、部署或验签失败时保留上一次的成品。此流程不会覆盖“应用程序”里的旧版。两个版本共用单实例锁和配置，修改设置会写入同一份文件。
 
@@ -53,15 +55,20 @@ Steam 下载器只在导入时启动。请使用本版配套的下载器，旧�
 
 ### macOS
 
-使用 Xcode 及对应架构的 Qt，下面以 Qt 6.11 和 macOS 13 部署目标为例。将 `QT_ROOT` 设为 Qt 的 macos 目录，目录中应有 `lib/cmake/Qt6`。默认只构建本机架构。需要两种架构时，Qt 本身也要支持两种架构，并在配置时指定 `-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"`。
+发布请运行 [`./desktop/tool/package-macos.sh`](tool/package-macos.sh)。默认只将安装镜像 `AuraStage-<版本>-macos-<架构>.dmg` 写入 `build/release/`，镜像里仍是可拖到“应用程序”的 `AuraStage.app`。脚本退出时清理临时应用。加 `--clean` 只清理当前架构的 CMake 构建目录，保留 SDK 和已下载的 SDK 压缩包。
+
+常规打包在 `build/.aurastage.noindex/ready/` 中以 `AuraStage.payload` 保存最近一次签名成品。[`./desktop/tool/run-macos.sh --no-build`](tool/run-macos.sh) 会将其改回 `AuraStage.app` 后启动。IDEA 和 `--app-only` 直接生成同一位置的开发版应用。手动挂载镜像或启动开发版时，系统仍可能列出其中的应用。安装后请推出镜像，登录启动请在“应用程序”里的版本中设置。
+
+如需手动使用 CMake，可按下面的示例操作。手动构建会保留编译和安装生成的两份应用。使用 Xcode 及对应架构的 Qt，下面以 Qt 6.11 和 macOS 13 部署目标为例。将 `QT_ROOT` 设为 Qt 的 macos 目录，目录中应有 `lib/cmake/Qt6`。默认只构建本机架构。需要两种架构时，Qt 本身也要支持两种架构，并在配置时指定 `-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"`。
 
 ```sh
-cmake -S desktop -B build/desktop-mac -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
-cmake --build build/desktop-mac --parallel
-cmake --install build/desktop-mac --prefix "$PWD/build/desktop-mac/stage"
+build="$PWD/build/.aurastage.noindex/manual"
+cmake -S desktop -B "$build" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+cmake --build "$build" --parallel
+cmake --install "$build" --prefix "$build/stage"
 ```
 
-应用位于 `build/desktop-mac/stage/AuraStage.app`，本地临时签名，未公证。
+手动安装的应用位于 `build/.aurastage.noindex/manual/stage/AuraStage.app`，本地临时签名，未公证。
 
 ### Windows
 

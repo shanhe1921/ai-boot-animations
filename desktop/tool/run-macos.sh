@@ -8,9 +8,12 @@
 set -euo pipefail
 
 tool_dir="$(cd "$(dirname "$0")" && pwd)"
-root="$(cd "$tool_dir/../.." && pwd)"
+root="$(cd "$tool_dir/../.." && pwd -P)"
 app=AuraStage
-bundle="$root/build/release/$app.app"
+cache="$root/build/.aurastage.noindex"
+ready="$cache/ready"
+bundle="$ready/$app.app"
+payload="$ready/$app.payload"
 no_build=0
 clean_build=0
 app_args=()
@@ -39,6 +42,12 @@ if [[ "$no_build" -eq 0 ]]; then
     pkg_args=(--app-only)
     if [[ "$clean_build" -eq 1 ]]; then pkg_args+=(--clean); fi
     "$tool_dir/package-macos.sh" "${pkg_args[@]}"
+elif [[ -L "$root/build" || -L "$cache" || -L "$ready" || -L "$bundle" ]]; then
+    printf '启动中止：应用缓存路径不能是符号链接。\n' >&2
+    exit 1
+elif [[ ! -e "$bundle" && -d "$payload" && ! -L "$payload" && -x "$payload/Contents/MacOS/$app" ]]; then
+    # Restore the bundle name only when explicitly launching the signed build.
+    mv -n "$payload" "$bundle"
 fi
 
 [[ -x "$bundle/Contents/MacOS/$app" ]] || {

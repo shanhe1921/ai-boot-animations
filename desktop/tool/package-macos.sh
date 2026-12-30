@@ -1,15 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only
-# macOS 构建与安装包打包脚本：生成已签名 .app 和拖拽安装 .dmg
+# macOS 构建与安装包打包脚本，默认只向发布目录输出 .dmg
 # 用法：
-#   ./desktop/tool/package-macos.sh              构建 .app 并打包 .dmg 安装镜像
+#   ./desktop/tool/package-macos.sh              构建并签名应用，生成 .dmg 安装镜像
 #   ./desktop/tool/package-macos.sh --app-only   仅构建并签名 .app（供启动脚本复用）
 #   ./desktop/tool/package-macos.sh --universal  构建 arm64+x86_64 通用版（需通用 Qt）
 #   ./desktop/tool/package-macos.sh --clean      清理构建缓存后重新构建
 set -euo pipefail
 
 tool_dir="$(cd "$(dirname "$0")" && pwd)"
-root="$(cd "$tool_dir/../.." && pwd)"
+root="$(cd "$tool_dir/../.." && pwd -P)"
 cd "$root"
 
 app=AuraStage
@@ -67,12 +67,18 @@ else
     required_helpers=("SteamWorkshop-$arch")
 fi
 
-build="$root/build/idea-macos-$build_tag"
-sdks="$root/build/idea-sdks"
+cache="$root/build/.aurastage.noindex"
+build="$cache/cmake-$build_tag"
+sdks="$cache/sdks"
+ready="$cache/ready"
 release="$root/build/release"
-bundle="$release/$app.app"
+bundle="$ready/$app.payload"
+if [[ "$app_only" -eq 1 ]]; then bundle="$ready/$app.app"; fi
 dmg="$release/$app-$version-macos-$build_tag.dmg"
-mkdir -p "$sdks/archives" "$release"
+for dir in "$root/build" "$cache" "$build" "$sdks" "$sdks/archives" "$ready" "$release"; do
+    [[ ! -L "$dir" ]] || fail "构建目录不能是符号链接：$dir"
+done
+mkdir -p "$sdks/archives" "$ready" "$release"
 
 if [[ "$clean_build" -eq 1 && -d "$build" ]]; then
     printf '正在清理构建目录 %s …\n' "$build"
@@ -81,6 +87,8 @@ fi
 
 # Use private staging directories on the same volume as their destinations.
 staging=
+previous_bundle=
+registration_paths=()
 dmg_work=
 dmg_dev=
 dmg_mount=
@@ -98,25 +106,51 @@ cleanup_staging() {
         dmg_work=
     fi
     [[ -n "$staging" ]] || return 0
-    if [[ -d "$staging/previous.app" && ! -e "$bundle" ]]; then
-        mv "$staging/previous.app" "$bundle" || {
-            printf '上一次的应用保留在 %s/previous.app\n' "$staging" >&2
+    if [[ -n "$previous_bundle" && -d "$staging/previous" ]]; then
+        if [[ -e "$previous_bundle" || -L "$previous_bundle" ]] ||
+            ! mv "$staging/previous" "$previous_bundle"; then
+            printf '上一次的应用保留在 %s/previous\n' "$staging" >&2
             return 1
-        }
+        fi
     fi
     rm -rf -- "$staging"
     staging=
 }
-trap cleanup_staging EXIT
+
+finish_packaging() {
+    cleanup_staging
+    # Finder may have registered a temporary bundle even when Spotlight ignores it.
+    local lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    if [[ -x "$lsregister" && ${#registration_paths[@]} -gt 0 ]]; then
+        "$lsregister" -u "${registration_paths[@]}" >/dev/null 2>&1 ||
+            printf '无法清理本次打包的临时应用注册记录。\n' >&2
+    fi
+}
+trap finish_packaging EXIT
 
 check_archive() {
     printf '%s  %s\n' "$3" "$1" | /usr/bin/shasum -a "$2" --check -
 }
 
+# LaunchServices can register these SDK entries as apps even outside Spotlight.
+# Keep the exact names used by qmake and the .NET host. Never touch external SDKs.
+hide_sdk_app_entries() {
+    local sdk="$1" item
+    [[ -d "$sdk" && ! -L "$sdk" ]] || return 0
+    for item in "$sdk"/mkspecs/{*,unsupported/*}/Info.plist.app \
+                "$sdk"/shared/Microsoft.{NETCore,AspNetCore}.App; do
+        [[ -e "$item" && ! -L "$item" ]] || continue
+        [[ "$(cd -P "${item%/*}" && pwd -P)" == "$sdks/"* ]] || continue
+        registration_paths+=("$item")
+        [[ "$(/usr/bin/stat -f '%Sf' "$item")" != *hidden* ]] || continue
+        /usr/bin/chflags hidden "$item" || printf '无法为 SDK 文件或目录设置隐藏标记 %s\n' "$item" >&2
+    done
+}
+
 download_sdk() {
     local label="$1" url="$2" bits="$3" checksum="$4" destination="$5" required="$6"
     local archive="$sdks/archives/${url##*/}"
-    [[ ! -e "$destination" ]] || fail "工具目录不完整，请检查 $destination"
+    [[ ! -e "$destination" && ! -L "$destination" ]] || fail "工具目录不完整，请检查 $destination"
     staging="$(mktemp -d "$sdks/.download.XXXXXXXX")"
     if [[ ! -f "$archive" ]] || ! check_archive "$archive" "$bits" "$checksum"; then
         printf '正在下载 %s …\n' "$label"
@@ -132,11 +166,16 @@ download_sdk() {
         cmake -E tar xf "$archive"
         [[ -f "$required" ]] || fail "$label 解压后缺少 $required，已保留校验通过的压缩包。"
     )
+    hide_sdk_app_entries "$staging/payload"
     mv "$staging/payload" "$destination"
+    hide_sdk_app_entries "$destination"
     cleanup_staging
 }
 
 qt_cache="$sdks/qt-6.11.3"
+hide_sdk_app_entries "$qt_cache"
+hide_sdk_app_entries "$qt_cache/6.11.3/macos"
+hide_sdk_app_entries "$sdks/dotnet-10.0.405-$arch"
 qt_config=lib/cmake/Qt6/Qt6Config.cmake
 qt="${QT_ROOT:-}"
 if [[ -z "$qt" ]]; then
@@ -189,9 +228,14 @@ if [[ "$dotnet" == "$sdks/"* ]]; then export DOTNET_ROOT="${dotnet%/dotnet}"; fi
 export PATH="$qt/bin:$(dirname "$dotnet"):$PATH"
 unset DESTDIR QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH DYLD_FRAMEWORK_PATH DYLD_LIBRARY_PATH
 
+# Keep both the linker bundle and the deployed bundle in the disposable directory.
+staging="$(mktemp -d "$cache/.package.XXXXXXXX")"
+candidate="$staging/$app.app"
+registration_paths+=("$staging/compile/$app.app" "$candidate")
 printf '正在配置 %s（%s），Qt 目录为 %s …\n' "$app" "$build_tag" "$qt"
 cmake -S "$root/desktop" -B "$build" -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+    -DCMAKE_RUNTIME_OUTPUT_DIRECTORY:PATH="$staging/compile" \
     -DCMAKE_OSX_ARCHITECTURES="$cmake_archs" -DMACDEPLOYQT_EXECUTABLE:FILEPATH="$qt/bin/macdeployqt" \
     -U 'Qt6*_DIR' -DCMAKE_PREFIX_PATH="$qt" -DQt6_DIR="$qt/lib/cmake/Qt6" \
     -Ddotnet_sdk:FILEPATH="$dotnet"
@@ -199,9 +243,7 @@ cmake --build "$build" --target "$app" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:
 
 # Run macdeployqt on a clean bundle and sign nested Qt binaries.
 printf '正在部署并签名 %s.app …\n' "$app"
-staging="$(mktemp -d "$release/.package.XXXXXXXX")"
 cmake --install "$build" --config Release --prefix "$staging"
-candidate="$staging/$app.app"
 contents="$candidate/Contents"
 [[ -x "$contents/MacOS/$app" ]] || fail "打包缺少主程序。"
 for helper in "${required_helpers[@]}"; do
@@ -217,16 +259,27 @@ done
 /usr/bin/codesign --force --sign - "$candidate"
 /usr/bin/codesign --verify --deep --strict "$candidate"
 
-if [[ -e "$bundle" || -L "$bundle" ]]; then
-    [[ -d "$bundle" && ! -L "$bundle" && -f "$bundle/Contents/MacOS/$app" ]] ||
-        fail "目标位置已有其他文件，未覆盖 $bundle。"
-    mv "$bundle" "$staging/previous.app"
-fi
-mv "$candidate" "$bundle"
-cleanup_staging
-printf '应用已就绪：%s\n' "$bundle"
+# Keep one signed copy. Do not expose the DMG source to a concurrent --no-build launch.
+publish_bundle() {
+    local existing
+    for existing in "$ready/$app.app" "$ready/$app.payload"; do
+        [[ -e "$existing" || -L "$existing" ]] || continue
+        [[ -d "$existing" && ! -L "$existing" && -f "$existing/Contents/MacOS/$app" ]] ||
+            fail "目标位置已有其他文件，未覆盖 $existing。"
+        [[ -z "$previous_bundle" ]] || fail "缓存中存在两份应用，请检查 $ready。"
+        previous_bundle="$existing"
+    done
+    if [[ -n "$previous_bundle" ]]; then
+        mv "$previous_bundle" "$staging/previous"
+    fi
+    mv "$candidate" "$bundle"
+    previous_bundle=
+    if [[ "$app_only" -eq 0 ]]; then registration_paths+=("$ready/$app.app"); fi
+    printf '已缓存签名应用：%s\n' "$bundle"
+}
 
 if [[ "$app_only" -eq 1 ]]; then
+    publish_bundle
     exit 0
 fi
 
@@ -247,14 +300,15 @@ if command -v diskutil >/dev/null && diskutil image --help >/dev/null 2>&1; then
 fi
 
 if [[ "$use_diskutil_image" -eq 1 ]]; then
-    app_kib="$(du -sk "$bundle" | awk '{print $1}')"
+    app_kib="$(du -sk "$candidate" | awk '{print $1}')"
     dmg_mb="$(( (app_kib * 115 / 100 / 1024) + 64 ))"
     diskutil image create blank --format RAW --size "${dmg_mb}M" --volumeName "$app" --fs APFS "$rw_dmg" >/dev/null
     attach_out="$(diskutil image attach --nobrowse "$rw_dmg")"
 else
     dmg_root="$dmg_work/$app"
     mkdir -p "$dmg_root"
-    ditto "$bundle" "$dmg_root/$app.app"
+    registration_paths+=("$dmg_root/$app.app")
+    ditto "$candidate" "$dmg_root/$app.app"
     ln -s /Applications "$dmg_root/Applications"
     cp "$root/LICENSE" "$dmg_root/LICENSE.txt"
     cp "$icon_file" "$dmg_root/.VolumeIcon.icns"
@@ -268,9 +322,12 @@ if [[ -z "$dmg_mount" ]]; then
     dmg_mount="$(sed -nE 's|^.*(/Volumes/.*)$|\1|p' <<< "$attach_out" | awk '!found { sub(/[[:space:]]+$/, ""); print; found = 1 }')"
 fi
 [[ -n "$dmg_dev" && -n "$dmg_mount" && -d "$dmg_mount" ]] || fail "无法挂载临时磁盘镜像：$attach_out"
+if [[ "$dmg_mount" == "/Volumes/$app" || "$dmg_mount" == "/Volumes/$app "[0-9]* ]]; then
+    registration_paths+=("$dmg_mount/$app.app")
+fi
 
 if [[ "$use_diskutil_image" -eq 1 ]]; then
-    ditto "$bundle" "$dmg_mount/$app.app"
+    ditto "$candidate" "$dmg_mount/$app.app"
     ln -s /Applications "$dmg_mount/Applications"
     cp "$root/LICENSE" "$dmg_mount/LICENSE.txt"
     cp "$icon_file" "$dmg_mount/.VolumeIcon.icns"
@@ -298,8 +355,8 @@ else
     hdiutil convert "$rw_dmg" -format UDZO -imagekey zlib-level=9 -o "$tmp_dmg" >/dev/null
 fi
 
-staging="$(mktemp -d "$release/.dmg.XXXXXXXX")"
 cp "$tmp_dmg" "$staging/installer.dmg"
+publish_bundle
 mv -f "$staging/installer.dmg" "$dmg"
 cleanup_staging
 
