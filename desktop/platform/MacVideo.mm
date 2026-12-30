@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "../platform.h"
+#include <QTimer>
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
@@ -285,7 +286,11 @@ class MacSurface final : public Surface {
     NSTextField *outline = nil;
     NSTextField *fill = nil;
     NSView *view = nil;
+    const bool loopOverlay;
+    QTimer orderGuard;
+    NSArray<NSNumber *> *lastOrder = nil;
     Window target;
+    bool followingMove = false;
     bool visible = false;
     bool playRequested = false;
     bool interactive = false;
@@ -363,6 +368,35 @@ class MacSurface final : public Surface {
         }
     }
 
+    bool canRaiseLoop() const
+    {
+        return loopOverlay && target.foregroundRevision && target.clip.isEmpty()
+            && (target.focused ? NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == target.pid
+                               : overlay.visible)
+            && NSEqualRects(overlay.frame, target.bounds.toCGRect())
+            && NSPointInRect(NSEvent.mouseLocation, target.bounds.toCGRect());
+    }
+
+    void lowerLoop()
+    {
+        orderGuard.stop();
+        lastOrder = nil;
+        overlay.level = NSNormalWindowLevel;
+    }
+
+    void alignFrame(const QRect &bounds)
+    {
+        const NSRect frame = bounds.toCGRect();
+        if (NSEqualSizes(overlay.frame.size, frame.size)) {
+            [overlay setFrameOrigin:frame.origin];
+            if (controls && !controls.parentWindow) [controls setFrameOrigin:frame.origin];
+            return;
+        }
+        [overlay setFrame:frame display:YES];
+        [controls setFrame:frame display:YES];
+        layoutCaption();
+    }
+
     void present(bool reorder = false)
     {
         if (!overlay) {
@@ -371,12 +405,39 @@ class MacSurface final : public Surface {
         }
         const bool allowed = visible && target.id && !target.occluded && session->ready
             && (!overlay.visible || overlay.onActiveSpace);
-        if (allowed && overlay.visible && !reorder) return;
+        const bool wantsRaise = allowed && canRaiseLoop();
+        if (allowed && overlay.visible && !reorder && wantsRaise == (overlay.level == raisedLoopLevel)) return;
         // The target can move, disappear or become covered while the video loads.
-        if (allowed && canPresentOverlay(target)) {
-            [overlay orderWindow:NSWindowAbove relativeTo:static_cast<NSInteger>(target.id)];
-        } else if (overlay.visible) {
-            [overlay orderOut:nil];
+        const bool raise = wantsRaise && isForegroundTarget(target);
+        const QRect checked = allowed && !raise ? verifiedOverlayBounds(target) : QRect{};
+        // The order guard can run between mouse events. An already visible loop
+        // may follow a newer, unobstructed origin without losing its video frame.
+        const bool translated = loopOverlay && overlay.visible && !checked.isEmpty()
+            && checked != target.bounds && checked.size() == target.bounds.size() && target.clip.isEmpty();
+        const bool safe = raise || translated || (!checked.isEmpty() && checked == target.bounds);
+        const bool lowering = overlay.level == raisedLoopLevel && (!raise || !overlay.visible);
+        // A level change puts the panel at the front of the new level. Keep its
+        // frame on screen only when the entire target was just verified clear.
+        if (overlay.visible && !safe) [overlay orderOut:nil];
+        if (lowering) {
+            lowerLoop();
+            reorder = true;
+        }
+        if (translated) {
+            followingMove = true;
+            target.foregroundRevision = 0;
+            target.bounds = checked;
+            alignFrame(checked);
+        }
+        if (safe && overlay.level == NSNormalWindowLevel) {
+            if (!overlay.visible || reorder)
+                [overlay orderWindow:NSWindowAbove relativeTo:static_cast<NSInteger>(target.id)];
+            // Keep a click-through loop above its own window across repeated clicks.
+            if (raise && overlay.visible && overlay.onActiveSpace && canRaiseLoop()) {
+                overlay.level = raisedLoopLevel;
+                lastOrder = [NSWindow windowNumbersWithOptions:NSWindowNumberListAllApplications];
+                orderGuard.start();
+            }
         }
         updateControls();
         [session setPlaying:playRequested && overlay.visible];
@@ -384,8 +445,32 @@ class MacSurface final : public Surface {
 
 public:
     MacSurface(const QString &file, bool loop, Callbacks callbacks, QWidget *host)
+        : loopOverlay(loop && !host)
     {
         session->callbacks = std::move(callbacks);
+        if (loopOverlay) {
+            // Same-app dialogs can appear without a workspace activation.
+            orderGuard.setInterval(50);
+            QObject::connect(&orderGuard, &QTimer::timeout, &orderGuard, [this] {
+                if (!overlay.visible) {
+                    lowerLoop();
+                    return;
+                }
+                // An adjacent window can move over the target without changing
+                // its window number or order. Check until a fresh snapshot
+                // confirms the focused target is first again.
+                if (target.checkOverlap || !target.focused) {
+                    present(true);
+                    return;
+                }
+                NSArray<NSNumber *> *order = [NSWindow windowNumbersWithOptions:NSWindowNumberListAllApplications];
+                if (lastOrder && overlay.onActiveSpace && canRaiseLoop() && [order isEqualToArray:lastOrder])
+                    return;
+                target.checkOverlap = true;
+                lastOrder = order;
+                present(true);
+            });
+        }
         NSView *container;
         if (host) {
             container = (__bridge NSView *)reinterpret_cast<void *>(host->winId());
@@ -412,6 +497,7 @@ public:
 
     ~MacSurface() override
     {
+        orderGuard.stop();
         [session close];
         if (controls.parentWindow) [overlay removeChildWindow:controls];
         [controls close];
@@ -422,8 +508,20 @@ public:
     void place(const Window &window) override
     {
         if (!overlay) return;
-        const bool reorder = window.misplaced || (window.focused && !target.focused);
-        if (window.id && target.id != window.id) {
+        const bool sameTarget = window.id && target.id == window.id && target.pid == window.pid;
+        const bool frameChanged = window.id && (target.bounds != window.bounds
+            || !NSEqualRects(overlay.frame, window.bounds.toCGRect()));
+        // A held button alone is a click. Once movement starts, identical
+        // intermediate samples must not raise the panel again before mouse-up.
+        followingMove = sameTarget && (frameChanged || (followingMove && window.dragging));
+        bool reorder = window.misplaced || (window.focused && !target.focused);
+        if (overlay.level == raisedLoopLevel && (!sameTarget || frameChanged || !window.clip.isEmpty())) {
+            if (overlay.visible && (!sameTarget || !window.clip.isEmpty() || !overlay.onActiveSpace))
+                [overlay orderOut:nil];
+            lowerLoop();
+            reorder = true;
+        }
+        if (window.id && !sameTarget) {
             if (overlay.visible) {
                 [overlay orderOut:nil];
                 updateControls();
@@ -433,18 +531,13 @@ public:
             overlay.identifier = ident;
             if (controls) controls.identifier = ident;
         }
-        if (window.id && target.bounds != window.bounds) {
-            const auto &b = window.bounds;
-            NSRect frame = NSMakeRect(b.x(), b.y(), b.width(), b.height());
-            [overlay setFrame:frame display:YES];
-            [controls setFrame:frame display:YES];
-            layoutCaption();
-        }
+        if (frameChanged) alignFrame(window.bounds);
         if (target.clip != window.clip || (!window.clip.isEmpty() && target.bounds.size() != window.bounds.size())) {
             applyClip(view, window.clip);
             applyClip(controls.contentView, window.clip);
         }
         target = window;
+        if (followingMove) target.foregroundRevision = 0;
         present(reorder);
     }
 

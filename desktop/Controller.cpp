@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "Controller.h"
+#ifdef Q_OS_MACOS
+#include <QScopedValueRollback>
+#endif
 
 namespace boot {
 Controller::Controller(Settings &settings) : settings_(settings) {
@@ -37,6 +40,18 @@ void Controller::changed(Change change) {
         return;
     }
     if (change == Change::Wake) sleeping_ = false;
+#ifdef Q_OS_MACOS
+    if (change == Change::Stacking) {
+        // Reconcile the visible panel within the focus/pointer event. WindowServer
+        // may finish the click's ordering after the workspace notification.
+        if (!refreshing_ && (targets_[0].playback.looping() || targets_[1].playback.looping())) {
+            refresh();
+            schedule(16);
+            return;
+        }
+        change = Change::Visibility;
+    }
+#endif
     if (change == Change::Geometry && !targets_[0].playback.tracksGeometry() &&
         !targets_[1].playback.tracksGeometry()) return;
     if ((change == Change::Geometry || change == Change::Visibility) &&
@@ -48,6 +63,9 @@ void Controller::changed(Change change) {
 
 void Controller::refresh() {
     if (sleeping_) return;
+#ifdef Q_OS_MACOS
+    QScopedValueRollback<bool> guard(refreshing_, true);
+#endif
     const auto windows = monitor_->snapshot();
     const auto now = elapsed_.elapsed();
     for (App app : apps) {
@@ -72,13 +90,18 @@ void Controller::refresh() {
         } else if (t.playback.active()) {
             auto visible = w;
 #ifdef Q_OS_MACOS
-            // Hide the rectangle during Dock/Space transitions, not live mouse drags.
+            // A translation may arrive just after mouse-up. Only a new window or
+            // a non-interactive size change needs the Dock transition delay.
             if (!w.id || w.dragging || t.last.dragging) t.settlingUntil = 0;
-            else if (w.id != t.last.id || w.bounds != t.last.bounds)
+            else if (w.id != t.last.id || w.bounds.size() != t.last.bounds.size())
                 t.settlingUntil = now + 180;
             if (now < t.settlingUntil) {
                 visible.id = 0;
                 schedule(30);
+            } else if (w.id && w.id == t.last.id && !w.dragging &&
+                       (t.last.dragging || w.bounds != t.last.bounds)) {
+                // Pick up the final frame even if there is no more mouse input.
+                schedule(16);
             }
 #endif
             t.playback.follow(visible, false);

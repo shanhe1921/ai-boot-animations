@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QRect>
 #ifdef Q_OS_MACOS
+#include <CoreGraphics/CGWindowLevel.h>
 #include <QRegion>
 #endif
 #include <QString>
@@ -31,10 +32,12 @@ struct Window {
     // Only partially covered windows need a mask, in local AppKit coordinates.
     QRegion clip;
     bool misplaced = false;
+    quint64 foregroundRevision = 0;
+    bool checkOverlap = false;
 #endif
 };
 using Snapshot = std::array<Window, 2>;
-enum class Change { Applications, Visibility, Geometry, Sleep, Wake, Reopen };
+enum class Change { Applications, Visibility, Geometry, Sleep, Wake, Reopen, Stacking };
 using Notify = std::function<void(Change)>;
 
 class Monitor {
@@ -45,7 +48,10 @@ public:
 };
 std::unique_ptr<Monitor> monitor(Notify notify);
 #ifdef Q_OS_MACOS
-bool canPresentOverlay(const Window &target);
+inline constexpr CGWindowLevel raisedLoopLevel = kCGNormalWindowLevel + 1;
+bool isForegroundTarget(const Window &target);
+// Empty if the target disappeared or the current mask would expose another window.
+QRect verifiedOverlayBounds(const Window &target);
 #endif
 
 struct Callbacks {

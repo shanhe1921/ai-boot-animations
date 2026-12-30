@@ -36,6 +36,9 @@ private:
     QElapsedTimer elapsed_;
     QTimer timer_;
     bool sleeping_ = false;
+#ifdef Q_OS_MACOS
+    bool refreshing_ = false;
+#endif
     std::unique_ptr<Monitor> monitor_;
 };
 } // namespace boot

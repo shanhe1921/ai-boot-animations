@@ -4,11 +4,26 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "../platform.h"
+#include <algorithm>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace {
+NSString *const overlayPrefix = @"boot-overlay-";
+// Main-thread only. Invalidate snapshots held by pending video callbacks
+// before the controller gets its next turn on the event loop.
+quint64 foregroundRevision = 1;
+
+void withdrawRaisedLoop()
+{
+    ++foregroundRevision;
+    for (NSWindow *panel in NSApp.windows) {
+        if (panel.level == boot::raisedLoopLevel && [panel.identifier hasPrefix:overlayPrefix])
+            [panel orderOut:nil];
+    }
+}
+
 NSString *bundleId(boot::App app)
 {
     return app == boot::App::Codex ? @"com.openai.codex" : @"com.google.antigravity";
@@ -20,12 +35,14 @@ NSString *bundleId(boot::App app)
     boot::Notify notify;
     CFTimeInterval refreshApplicationsAt;
     CFTimeInterval spaceChangeUntil;
+    CFTimeInterval recheckAt;
+    boot::Snapshot pointerTargets;
+    quintptr pointerWindow;
     bool hasTarget;
 @private
     id mouseMonitor;
     unsigned sleeping;
     bool geometryPending;
-    CFTimeInterval recheckAt;
 }
 - (void)workspaceChanged:(NSNotification *)note;
 - (void)processChange:(NSNotification *)note;
@@ -40,8 +57,9 @@ NSString *bundleId(boot::App app)
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     for (NSNotificationName name in @[
         NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-        NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-        NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceActiveSpaceDidChangeNotification,
+        NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidDeactivateApplicationNotification,
+        NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+        NSWorkspaceActiveSpaceDidChangeNotification,
         NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification,
         NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
         NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceSessionDidBecomeActiveNotification
@@ -52,11 +70,33 @@ NSString *bundleId(boot::App app)
                                               name:NSApplicationDidChangeScreenParametersNotification
                                             object:nil];
     __weak BootWorkspaceObserver *weakSelf = self;
-    NSEventMask dragEvents = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp;
-    mouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:dragEvents
-        handler:^(NSEvent *) {
+    NSEventMask mouseEvents = NSEventMaskMouseMoved | NSEventMaskLeftMouseDown
+        | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp;
+    mouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mouseEvents
+        handler:^(NSEvent *event) {
             BootWorkspaceObserver *observer = weakSelf;
-            if (!observer || !observer->hasTarget || observer->sleeping || observer->geometryPending) return;
+            if (!observer || !observer->hasTarget || observer->sleeping) return;
+            if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDown) {
+                // Watch both windows before a click. App activation arrives too late
+                // to protect the first frame when switching between adjacent windows.
+                const NSPoint point = NSEvent.mouseLocation;
+                quintptr underPointer = 0;
+                for (const auto &candidate : observer->pointerTargets) {
+                    if (candidate.id && NSPointInRect(point, candidate.bounds.toCGRect())) {
+                        underPointer = candidate.id;
+                        break;
+                    }
+                }
+                if (underPointer != observer->pointerWindow) {
+                    // Let the surface lower in place if the old target is still clear.
+                    if (observer->pointerWindow) ++foregroundRevision;
+                    observer->pointerWindow = underPointer;
+                    observer->notify(boot::Change::Stacking);
+                    return;
+                }
+                if (event.type == NSEventTypeMouseMoved) return;
+            }
+            if (observer->geometryPending) return;
             observer->geometryPending = true;
             dispatch_async(dispatch_get_main_queue(), ^{
                 BootWorkspaceObserver *current = weakSelf;
@@ -75,6 +115,10 @@ NSString *bundleId(boot::App app)
 
 - (void)workspaceChanged:(NSNotification *)note
 {
+    if (NSThread.isMainThread) {
+        [self processChange:note];
+        return;
+    }
     __weak BootWorkspaceObserver *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         BootWorkspaceObserver *observer = weakSelf;
@@ -87,10 +131,11 @@ NSString *bundleId(boot::App app)
     using boot::Change;
     NSNotificationName name = note.name;
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    const bool trackedApp = [app.bundleIdentifier isEqual:bundleId(boot::App::Codex)]
+        || [app.bundleIdentifier isEqual:bundleId(boot::App::Antigravity)];
     if ([name isEqual:NSWorkspaceDidLaunchApplicationNotification]
         || [name isEqual:NSWorkspaceDidTerminateApplicationNotification]) {
-        if (![app.bundleIdentifier isEqual:bundleId(boot::App::Codex)]
-            && ![app.bundleIdentifier isEqual:bundleId(boot::App::Antigravity)]) return;
+        if (!trackedApp) return;
         refreshApplicationsAt = 0;
         notify(Change::Applications);
         return;
@@ -105,16 +150,49 @@ NSString *bundleId(boot::App app)
     else if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) sleeping |= 4;
     else if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) sleeping &= ~4u;
     if (previous || sleeping) {
-        if (!previous) notify(Change::Sleep);
-        else if (!sleeping) notify(Change::Wake);
+        if (!previous) {
+            pointerWindow = 0;
+            pointerTargets = {};
+            withdrawRaisedLoop();
+            notify(Change::Sleep);
+        } else if (!sleeping) notify(Change::Wake);
         return;
     }
     if (!hasTarget) return;
     const bool changingSpace = [name isEqual:NSWorkspaceActiveSpaceDidChangeNotification];
-    if (changingSpace || [name isEqual:NSWorkspaceDidActivateApplicationNotification]) {
+    const bool activating = [name isEqual:NSWorkspaceDidActivateApplicationNotification];
+    const bool deactivating = [name isEqual:NSWorkspaceDidDeactivateApplicationNotification];
+    if ((activating || deactivating) && app && pointerWindow) {
+        for (const auto &candidate : pointerTargets) {
+            if (candidate.id != pointerWindow) continue;
+            // Keep the already visible loop across the old app's deactivation
+            // and this target's activation, only while the whole target is clear.
+            const bool switchingToTarget = (activating && candidate.pid == app.processIdentifier)
+                || (deactivating && candidate.pid != app.processIdentifier);
+            if (switchingToTarget && boot::isForegroundTarget(candidate)) {
+                if (activating) recheckAt = 0;
+                notify(Change::Stacking);
+                return;
+            }
+        }
+    }
+    if (changingSpace || activating || deactivating
+        || [name isEqual:NSWorkspaceDidHideApplicationNotification]
+        || [name isEqual:NSWorkspaceDidUnhideApplicationNotification]
+        || [name isEqual:NSApplicationDidChangeScreenParametersNotification]) {
         // WindowServer can still report the previous Space or stacking order.
-        recheckAt = CACurrentMediaTime() + 0.3;
+        // If activation beat the pointer event, allow a fresh, fully checked
+        // front window to prepare now instead of waiting out the cooldown.
+        const bool activeTarget = activating && trackedApp
+            && app.processIdentifier == NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        recheckAt = activeTarget ? 0 : CACurrentMediaTime() + 0.3;
         if (changingSpace) spaceChangeUntil = recheckAt;
+        pointerWindow = 0;
+        pointerTargets = {};
+        // A focus change alone does not mean the target has been covered.
+        // Invalidate old callbacks, then reconcile both targets synchronously.
+        if (activating || deactivating) ++foregroundRevision;
+        else withdrawRaisedLoop();
         __weak BootWorkspaceObserver *weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             BootWorkspaceObserver *observer = weakSelf;
@@ -122,7 +200,7 @@ NSString *bundleId(boot::App app)
                 observer->notify(Change::Visibility);
         });
     }
-    notify(Change::Visibility);
+    notify(activating || deactivating ? Change::Stacking : Change::Visibility);
 }
 
 - (void)dealloc
@@ -138,6 +216,7 @@ namespace {
 struct LayerWindow {
     pid_t owner;
     quintptr id;
+    int level;
     QRect bounds;
     size_t order;
 };
@@ -174,22 +253,22 @@ WindowStack screenWindows(CGWindowID target = kCGNullWindowID)
             NSWindow *ownWindow = [NSApp windowWithWindowNumber:windowNumber];
             if (!ownWindow) continue;
             NSString *ident = ownWindow.identifier;
-            NSString *prefix = @"boot-overlay-";
-            if ([ident hasPrefix:prefix]) {
-                const auto targetId = static_cast<quintptr>([[ident substringFromIndex:prefix.length] longLongValue]);
+            if ([ident hasPrefix:overlayPrefix]) {
+                const auto targetId = static_cast<quintptr>([[ident substringFromIndex:overlayPrefix.length] longLongValue]);
                 if (targetId) stack.panels.push_back({targetId, windowLayer, currentOrder});
                 continue;
             }
         }
-        // Higher levels already sit above our normal-level panels.
-        if (windowLayer != NSNormalWindowLevel) continue;
+        // A window at the loop's own level must also prevent elevation.
+        if (windowLayer != NSNormalWindowLevel && windowLayer != raisedLoopLevel) continue;
         CGRect r;
         if (!CGRectMakeWithDictionaryRepresentation(
                 (__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds], &r)) continue;
         // Quartz measures from the top of the primary screen, AppKit from the bottom.
         const QRect bounds(qRound(r.origin.x), qRound(height - CGRectGetMaxY(r)),
                            qRound(r.size.width), qRound(r.size.height));
-        stack.layers.push_back({pid, windowNumber, bounds, currentOrder});
+        if (bounds.isEmpty()) continue;
+        stack.layers.push_back({pid, windowNumber, windowLayer, bounds, currentOrder});
     }
     return stack;
 }
@@ -230,6 +309,9 @@ public:
                 observer->refreshApplicationsAt = now + 2;
                 observer->hasTarget = pids[0] || pids[1];
             }
+            const auto previousPointerWindow = observer->pointerWindow;
+            observer->pointerWindow = 0;
+            observer->pointerTargets = {};
             if (!observer->hasTarget) return result;
             const bool dragging = (NSEvent.pressedMouseButtons & 1) != 0;
             const auto [layers, panels] = screenWindows();
@@ -247,7 +329,8 @@ public:
                 size_t targetIdx = layers.size();
                 for (size_t i = 0; i < layers.size(); ++i) {
                     const auto &layer = layers[i];
-                    if (layer.owner != window.pid || layer.bounds.width() < 300 || layer.bounds.height() < 200) continue;
+                    if (layer.owner != window.pid || layer.level != NSNormalWindowLevel
+                        || layer.bounds.width() < 300 || layer.bounds.height() < 200) continue;
                     const qint64 area = qint64(layer.bounds.width()) * layer.bounds.height();
                     if (area <= largest) continue;
                     largest = area;
@@ -273,7 +356,9 @@ public:
                 if (!nearestBlocker) unsafeTarget = 0;
                 for (const auto &panel : panels) {
                     if (panel.targetId != window.id) continue;
-                    if (nearestBlocker && (panel.level > NSNormalWindowLevel || panel.order < nearestBlocker->order)) {
+                    // A raised loop is withdrawn by place() as soon as overlap appears.
+                    // Only latch a failure if ordinary target-relative ordering failed.
+                    if (nearestBlocker && panel.level != raisedLoopLevel && panel.order < nearestBlocker->order) {
                         // A hidden panel disappears from the next snapshot. Keep it hidden
                         // until the overlap clears, even if focus or geometry changes.
                         unsafeTarget = window.id;
@@ -285,6 +370,18 @@ public:
                     exposed.translate(-window.bounds.topLeft());
                     window.clip = std::move(exposed);
                 }
+                if (!nearestBlocker && !window.occluded) {
+                    // Only an actual pointer entry can prepare an inactive target.
+                    // A stationary pointer after switching away must not raise it.
+                    const bool entered = previousPointerWindow == window.id;
+                    const bool frontmost = window.focused && targetIdx == 0 && now >= observer->recheckAt;
+                    if ((entered || frontmost) && NSPointInRect(NSEvent.mouseLocation, window.bounds.toCGRect())) {
+                        observer->pointerWindow = window.id;
+                        window.foregroundRevision = foregroundRevision;
+                        window.checkOverlap = targetIdx != 0;
+                    }
+                    observer->pointerTargets[index(app)] = window;
+                }
             }
             return result;
         }
@@ -292,18 +389,33 @@ public:
 };
 }
 
-bool canPresentOverlay(const Window &target)
+bool isForegroundTarget(const Window &target)
 {
-    if (!target.id || target.occluded) return false;
+    if (!target.id || target.bounds.isEmpty() || target.foregroundRevision != foregroundRevision
+        || !target.clip.isEmpty()) return false;
+    // AppKit ignores click-through panels when hit testing. The hit alone
+    // doesn't rule out a window overlapping a different part of the target.
+    const NSInteger hit = [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0];
+    return hit == static_cast<NSInteger>(target.id) && verifiedOverlayBounds(target) == target.bounds;
+}
+
+QRect verifiedOverlayBounds(const Window &target)
+{
+    if (!target.id || target.occluded) return {};
     const auto stack = screenWindows(static_cast<CGWindowID>(target.id));
-    for (const auto &layer : stack.layers) {
-        if (layer.id == target.id) return layer.owner == target.pid && layer.bounds == target.bounds;
-        if (!layer.bounds.intersects(target.bounds)) continue;
-        // Reject a stale mask if a new window now intersects the exposed region.
-        if (target.clip.isEmpty() || target.clip.intersects(layer.bounds.translated(-target.bounds.topLeft())))
-            return false;
+    const auto current = std::find_if(stack.layers.begin(), stack.layers.end(),
+        [&target](const LayerWindow &layer) { return layer.id == target.id; });
+    if (current == stack.layers.end() || current->owner != target.pid || current->level != NSNormalWindowLevel)
+        return {};
+    // Use the target and blockers from one sample. Never translate a stale mask.
+    const QRect &bounds = current->bounds;
+    if (!target.clip.isEmpty() && bounds != target.bounds) return {};
+    for (auto it = stack.layers.begin(); it != current; ++it) {
+        if (!it->bounds.intersects(bounds)) continue;
+        if (target.clip.isEmpty() || target.clip.intersects(it->bounds.translated(-bounds.topLeft())))
+            return {};
     }
-    return false;
+    return bounds;
 }
 
 std::unique_ptr<Monitor> monitor(Notify notify)
